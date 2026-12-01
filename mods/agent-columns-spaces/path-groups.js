@@ -83,6 +83,26 @@ export function tabNodes(group, raw) {
   for (const agent of spaceAgents(group, raw)) map.get(agent.tab.id).children.push(agentNode(agent));
   return [...map.values()];
 }
+/** @param {any} group @param {string} mode @param {any} focus @param {Map<string,any>} raw */
+export function scopedTerminals(group, mode, focus, raw) {
+  const agents = spaceAgents(group, raw);
+  const anchor = agents.find(agent => (focus?.pane && agent.pane.pane === focus.pane)
+    || ([focus?.terminal, focus?.shown, focus?.agent].some(id => id && agent.terminal === id)));
+  if (!anchor) return [];
+  const flatten = node => node.kind === "agent"
+    ? [node.agent.terminal, ...node.children.flatMap(flatten)]
+    : node.children.flatMap(flatten);
+  if (mode === "directory") {
+    const block = directoryNodes(group, raw).find(node => node.children.some(child => child.agent.terminal === anchor.terminal));
+    return block ? flatten(block) : [];
+  }
+  if (mode === "team") {
+    const contains = node => node.agent.terminal === anchor.terminal || node.children.some(contains);
+    const block = teamNodes(group, raw).find(contains);
+    return block ? flatten(block) : [];
+  }
+  return tabNodes(group, raw).find(node => node.tab.id === anchor.tab.id)?.children.flatMap(flatten) ?? [];
+}
 
 
 /** @param {import('herdr').SpaceInfo[]} spaces @param {import('herdr').PaneInfo[]} panes @param {Record<string,import('./project-bindings.js').Binding>} bindings @param {Map<string,any>} raw */

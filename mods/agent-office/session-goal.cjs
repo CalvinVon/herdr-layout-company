@@ -58,8 +58,13 @@ function currentRequest(pid) {
   return { text: latestRequest(rows), todo: latestTodo(rows) };
 }
 
+function currentRequests(pids) {
+  return Object.fromEntries([...new Set(pids)].map(pid => {
+    try { return [pid, currentRequest(pid)]; }
+    catch { return [pid, null]; }
+  }));
+}
 module.exports = { latestRequest, latestTodo };
 if (require.main === module) {
-  try { process.stdout.write(JSON.stringify(currentRequest(process.argv[2] ?? ''))); }
-  catch { process.stdout.write(JSON.stringify({ text: null, todo: [] })); }
+  process.stdout.write(JSON.stringify(currentRequests(process.argv.slice(2))));
 }

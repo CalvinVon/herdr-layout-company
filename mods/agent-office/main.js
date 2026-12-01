@@ -15,6 +15,7 @@ import * as T from "./themes.js";
 import { ProjectSelection, projectRooms, roomState, ROOM_STATE_KEYS } from "./projects.js";
 import * as S from "./wall-services.js";
 import { artifactOwner, verifyArtifactOwners } from "./artifacts.js";
+import { groupPaths, scopedTerminals } from "../agent-columns-spaces/path-groups.js";
 
 // Location is rounded before requesting the current conditions from Open-Meteo.
 const WEATHER = true;
@@ -122,6 +123,7 @@ export default class Office extends View {
     this.wallExtras = {};
     this.wallPublications = {};
     this.wallGoal = null;
+    this.wallTasks = [];
     this.wallDismissed = {};
     this.wallLastRequest = shared("office-wall.remove-request")?.token;
     this.wallFileText = null;
@@ -142,6 +144,7 @@ export default class Office extends View {
       if (changed) {
         this.wallFocusKey = key;
         this.wallGoal = null;
+        this.wallTasks = [];
         this.wallExtras = Object.fromEntries(Object.entries(this.wallPublications).map(([room, cards]) => [room, [...cards]]));
         cx.notify();
       }
@@ -286,28 +289,42 @@ export default class Office extends View {
         }
         let focus = focused();
         let goal = S.activeSessionGoal(Array.isArray(latest) ? latest : [], agents(), focus);
-        const owner = goal && agents().find(agent => `goal:${agent.address}` === goal.card.id);
-        const pid = owner && terminals().find(terminal => terminal.address === owner.address)?.foreground?.pid;
-
-        if (goal && pid && /^(?:omp|ohmypi)$/i.test(owner?.app ?? "")) {
-          try {
-            const request = await exec("node", [`${appHome()}/mods/agent-office/session-goal.cjs`, String(pid)]);
-            const state = request.code === 0 ? JSON.parse(request.stdout) : null;
-            focus = focused();
-            const current = S.activeSessionGoal(shared("workspace.office-groups") ?? [], agents(), focus);
-            const currentPid = terminals().find(terminal => terminal.address === owner.address)?.foreground?.pid;
-            if (current?.card.id !== goal.card.id || currentPid !== pid) goal = current;
-            else {
-              if (typeof state?.text === "string" && state.text.length >= 4) goal.card = { ...goal.card, text: state.text, source: "当前请求" };
-              if (state?.todo?.length) goal.card = { ...goal.card, tasks: state.todo };
-            }
-          } catch { /* A missing or ambiguous session keeps the verified title. */ }
+        const raw = new Map(terminals().map(terminal => [terminal.address, terminal]));
+        const view = shared("agent-columns.view") ?? "directory";
+        const focusKey = JSON.stringify([focus?.shown, focus?.terminal, focus?.agent, focus?.pane, focus?.tab, focus?.space]);
+        const group = groupPaths(spaces(), panes(), shared("workspace.project-bindings") ?? {}, raw)
+          .find(item => !item.binding.machine && item.entries.some(entry => entry.members.some(pane =>
+            pane.pane === focus?.pane || pane.terminal === focus?.terminal || pane.terminal === focus?.shown || pane.terminal === focus?.agent)));
+        const scope = group ? scopedTerminals(group, view, focus, raw) : [];
+        const pidByTerminal = new Map(scope.flatMap(address => {
+          const pid = raw.get(address)?.foreground?.pid;
+          return pid == null ? [] : [[address, String(pid)]];
+        }));
+        const pids = [...new Set(pidByTerminal.values())];
+        if (!pids.length) this.wallTasks = [];
+        else {
+          const request = await exec("node", [`${appHome()}/mods/agent-office/session-goal.cjs`, ...pids]);
+          const currentFocus = focused();
+          const currentFocusKey = JSON.stringify([currentFocus?.shown, currentFocus?.terminal, currentFocus?.agent, currentFocus?.pane, currentFocus?.tab, currentFocus?.space]);
+          if (request.code === 0 && currentFocusKey === focusKey) {
+            const state = JSON.parse(request.stdout);
+            this.wallTasks = scope.flatMap(address => (state[pidByTerminal.get(address)]?.todo ?? []).map(task => ({
+              ...task, text: `${address}: ${task.text}`,
+            })));
+            const goalPid = goal && pidByTerminal.get(goal.card.id.slice("goal:".length));
+            const text = goalPid && state[goalPid]?.text;
+            if (typeof text === "string" && text.length >= 4) goal.card = { ...goal.card, text, source: "当前请求" };
+          }
+          focus = currentFocus;
+          const current = S.activeSessionGoal(shared("workspace.office-groups") ?? [], agents(), focus);
+          if (current?.card.id !== goal?.card.id) goal = current;
         }
+        if (goal) goal.card = { ...goal.card, tasks: this.wallTasks };
         if (goal || focus?.terminal || focus?.agent) this.wallGoal = goal;
         if (this.wallGoal && this.wallDismissed[`${this.wallGoal.roomKey}:${this.wallGoal.card.id}`] === this.wallGoal.card.text) this.wallGoal = null;
         this.wallExtras = Object.fromEntries(Object.entries(this.wallPublications).map(([room, cards]) => [room, [...cards]]));
         if (this.wallGoal) (this.wallExtras[this.wallGoal.roomKey] ??= []).push(this.wallGoal.card);
-        const todo = this.wallGoal?.card.tasks ?? [];
+        const todo = this.wallTasks;
         const todoState = JSON.stringify([this.wallGoal?.card.id, todo]);
         if (todoState !== this.todoState) {
           this.todoState = todoState;
@@ -634,7 +651,7 @@ export default class Office extends View {
     const goal = wallCards.find(card => card.kind === "goal");
     const boardWidth = 412 + serviceTiles.length * 190;
     const boardHeight = Math.min(h + 10, g.wallBottom - 40);
-    const tasks = goal?.tasks ?? [];
+    const tasks = this.wallTasks;
     return [
       ...T.roomBackdrop(W, H, g, this.currentProject, s, weather),
       div().id("wall-fixtures").absolute().left(g.wallLeft + boardWidth + 12).top(40).w(fixtures.reduce((sum, [w]) => sum + w, 0) + 12 * (fixtures.length - 1)).h(stripHeight).flex().gap(12).children(g.wallOrder.map((index, position) => {

@@ -23,6 +23,8 @@ const cx = { notify() {}, timer: { every(ms, fn) { timers.set(ms, fn); }, after(
 async function flush() { while (pending.length) await Promise.all(pending.splice(0)); }
 const env = { ...model, ...load('artifacts.js', {}), S, View: class {}, div() {}, svg() {}, A: {}, T: {}, D: {},
   agents: () => [agent, secondAgent], terminals: () => [service, { address: 't1', foreground: { pid: 77 } }, { address: 't3', foreground: { pid: 88 } }], spaces: () => [], panes: () => [], machines: () => [{ name: null, layout: 'ready' }],
+  groupPaths: () => [{ binding: { machine: null }, entries: [{ members: [{ pane: 'p1', terminal: 't1' }, { pane: 'p3', terminal: 't3' }] }] }],
+  scopedTerminals: (_group, _view, current) => [current.terminal],
   focused: () => focus, shared: key => sharedValues[key], setShared: (key, value) => { sharedValues[key] = value; },
   appHome: () => '/app', readTextFile: async file => files.get(file) ?? null,
   writeTextFile: async (file, text, expected) => { if ((files.get(file) ?? null) !== expected) throw Error('stale'); files.set(file, text); },
@@ -31,7 +33,10 @@ const env = { ...model, ...load('artifacts.js', {}), S, View: class {}, div() {}
     if (command === 'mktemp') return { code: 0, stdout: '/tmp/wall-test\n' };
     if (args?.[1] === 'list') return { code: 0, stdout: JSON.stringify({ rooms: { 'local:a': publications } }) };
     if (args?.[1] === 'remove') { publications = publications.filter(card => card.id !== args[5]); return { code: 0, stdout: '' }; }
-    if (args?.[0]?.endsWith('session-goal.cjs')) return { code: 0, stdout: JSON.stringify({ text: args[1] === '88' ? '第二个请求' : '优先恢复二维码', todo: args[1] === '88' ? [] : [{ text: '恢复二维码', status: 'in_progress' }, { text: '验证展示', status: 'pending' }] }) };
+    if (args?.[0]?.endsWith('session-goal.cjs')) {
+      const pid = args[1], task = { text: '恢复二维码', status: 'in_progress' };
+      return { code: 0, stdout: JSON.stringify({ [pid]: { text: pid === '88' ? '第二个请求' : '优先恢复二维码', todo: pid === '88' ? [] : [task, { text: '验证展示', status: 'pending' }] } }) };
+    }
     if (args?.[0]?.endsWith('wall-observer.cjs')) return { code: 0, stdout: JSON.stringify({ parsed: { urls: ['http://localhost:8081/'] }, qr: Array.from({ length: 21 }, () => Array(21).fill(true)), qrKind: 'generated', qrUrl: 'http://localhost:8081/', complete: true }) };
     throw Error('unexpected command');
   }, run() {}, openOverlay() {}, fetch: async () => ({ ok: false }) };
@@ -42,7 +47,7 @@ const Office = load('main.js', env).default;
   let snapshot = JSON.parse(files.get('/tmp/wall-test/services.json'))['local:a'];
   assert.ok(snapshot.some(card => card.kind === 'goal' && card.text === '优先恢复二维码' && card.source === '当前请求'));
   assert.equal(snapshot[0].kind, 'goal');
-  assert.deepEqual(snapshot[0].tasks, [{ text: '恢复二维码', status: 'in_progress' }, { text: '验证展示', status: 'pending' }]);
+  assert.deepEqual(snapshot[0].tasks, [{ text: 't1: 恢复二维码', status: 'in_progress' }, { text: 't1: 验证展示', status: 'pending' }]);
   assert.ok(snapshot.some(card => card.kind === 'note' && card.text === '接口已确认'));
   assert.ok(snapshot.some(card => card.kind === 'file' && card.path === '/tmp/report.html'));
   assert.ok(snapshot.some(card => card.id === 't2' && card.qrKind === 'generated' && card.qr.length === 21));
