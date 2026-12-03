@@ -40,7 +40,7 @@ function fixture(panel, mode = 'floating', history = false) {
   const storage = new Map();
   const env = {
     View: class {}, div: element, svg: element, image: element, h_flex: element,
-    theme: () => ({ selected: 'selected', chrome: 'chrome' }), window: () => ({}),
+    theme: () => ({ surface: '#ffffff', selected: 'selected', chrome: 'chrome' }), window: () => ({}),
     spaces: () => [{ id: 's1', active: true, tabs: [] }], panes: () => [], terminals: () => [{ address: 'ttt1', state: 'live' }], machines: () => [],
     layout: () => tree,
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
@@ -130,3 +130,17 @@ for (const panel of ['files', 'changes', 'editor', null]) {
   }
 }
 console.log('Mode switches preserve the open Files/Changes/Editor panel and History; closed panels stay closed.');
+
+for (const panel of [null, 'files', 'changes']) {
+  const f = fixture(panel);
+  for (const request of ['/repo/plan.md', { path: '/repo/source.js', line: 12, column: 3 }]) {
+    const previous = f.tabs.floatingPanel;
+    f.values.set('files-markdown.open', request);
+    f.render();
+    assert.equal(f.layoutNode('panel').hidden, true, 'a file request must never insert the docked panel');
+    assert.equal(f.values.get('project-tabs.floating-panel').panel, 'files');
+    assert.equal(f.values.get('files-markdown.open'), request, 'the floating Files view receives the full request');
+    if (previous && panel !== 'changes') assert.equal(f.tabs.floatingPanel.id, previous.id, 'repeated links reuse the Files window');
+  }
+}
+console.log('Floating file links open or reuse Files without inserting a docked panel; source positions remain intact.');

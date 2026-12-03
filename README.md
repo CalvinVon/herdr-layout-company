@@ -49,6 +49,8 @@ Files 通过 `nextCommand()` 接收 `files-markdown.find`；仅配置快捷键�
 
 Files 的源码链接支持 `路径:行号` 和 `路径:行号:列号`；点击后进入源码视图、定位目标行并短暂高亮，重复跳转同一文件不重新加载。原生终端通过 `{path, line, column}` 保留定位信息，固定面板与悬浮 Files 都接收。此功能需要提供 `EditorState.reveal_line()` 的定制 Herdr 原生构建，更新后重新打开应用再使用。定位回归：`node mods/files-markdown/line-link-check.cjs`。
 
+Files 使用悬浮模式时，终端文件链接直接交给浮窗，不先展开右侧插入窗格，避免工作区短暂收缩。此行为需要应用 [悬浮 Files 原生补丁](docs/herdr-v0.1.13-floating-files.patch) 并重新构建、打开 Herdr；纯布局更新无法改变原生链接入口。回归检查：`node mods/project-panel-window/close-check.cjs`、`node mods/files-markdown/line-link-check.cjs`，以及补丁中的原生窗口测试。
+
 标题栏拖动使用 Herdr 原生窗口的 `drag_handle` 接口。使用 Herdr v0.1.13 源码时，可将 [原生补丁](docs/herdr-v0.1.13-title-drag.patch) 应用到源码根目录，然后重新构建 Herdr。
 
 关闭普通成员会直接结束该会话；关闭有下属成员的 Team Leader 时先确认，可选择“仅关闭 TL”（结束 TL，成员继续运行）、“关闭整个 Team”或取消。确认覆盖会话关闭按钮、右键菜单和关闭快捷键；关闭包含 TL 的标签页时也说明影响范围。此功能需要安装 `mods/team-close/`，并使用带有本仓库 [App 补丁](docs/herdr-v0.1.13-team-close.patch) 和 [Core 补丁](docs/herdr-core-v0.1.22-team-close.patch) 的原生版本；旧 Core 不支持保留成员时会拒绝操作，不会退回级联关闭。回归检查：`node mods/team-close/self-check.cjs`。
