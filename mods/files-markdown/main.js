@@ -4,6 +4,8 @@ import { v_flex, h_flex, Editor, EditorState, TextView, TextViewState, Input, In
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, shared, setShared, notify, props, nextCommand } from "herdr";
 
 function location() {
+  const publication = props()?.publication;
+  if (publication) return { cwd: publication.cwd, on: publication.on, space: publication.space };
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
@@ -45,6 +47,7 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
+    this.publication = props()?.publication;
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.text = null; this.find = null; this.document = null;
@@ -87,7 +90,8 @@ export default class Files extends View {
       this.context = { key: next, cwd, on }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
       this.pending = new Set(); this.marks = {}; this.show(null); this.watched = null; this.error = null; this.limited = false;
       this.loading = false;
-      if (saved?.file) this.show(saved.file, cx);
+      const file = saved?.file ?? this.publication?.path;
+      if (file) this.show(file, cx);
     }
     if (!cwd || this.loading) return;
     const context = this.context;
@@ -271,7 +275,7 @@ export default class Files extends View {
 
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
-    const mode = shared("project-tabs.panel-mode") || "inline", active = Boolean(props()?.floating) === (mode === "floating");
+    const mode = shared("project-tabs.panel-mode") || "inline", active = !this.publication && Boolean(props()?.floating) === (mode === "floating");
     const restore = shared("files-markdown.restore");
     if (active && restore?.mode === mode) {
       setShared("files-markdown.restore", null);

@@ -86,8 +86,9 @@ export function tabNodes(group, raw) {
 /** @param {any} group @param {string} mode @param {any} focus @param {Map<string,any>} raw */
 export function scopedTerminals(group, mode, focus, raw) {
   const agents = spaceAgents(group, raw);
-  const anchor = agents.find(agent => (focus?.pane && agent.pane.pane === focus.pane)
-    || ([focus?.terminal, focus?.shown, focus?.agent].some(id => id && agent.terminal === id)));
+  const target = focus?.shown || focus?.terminal || focus?.agent;
+  const anchor = agents.find(agent => target && agent.terminal === target)
+    ?? agents.find(agent => focus?.pane && agent.pane.pane === focus.pane);
   if (!anchor) return [];
   const flatten = node => node.kind === "agent"
     ? [node.agent.terminal, ...node.children.flatMap(flatten)]

@@ -1,10 +1,10 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, panes, terminals, machines, theme, layout, run, shared, setShared, openOverlay, exec, nextCommand, appHome, home, readTextFile, writeTextFile, pickFolder, notify, placement, props } from "herdr";
+import { spaces, panes, terminals, machines, theme, layout, focused, run, shared, setShared, openOverlay, exec, nextCommand, appHome, home, readTextFile, writeTextFile, pickFolder, notify, placement, props } from "herdr";
 import { blockCollapsed, toggleBlock, restoreZoom, maximizePane } from "./sidebar-collapse.js";
-import { groupPaths, directoryNodes, teamNodes, tabNodes } from "./path-groups.js";
+import { groupPaths, directoryNodes, teamNodes, tabNodes, scopedTerminals } from "./path-groups.js";
 import { resolveProject, readWorktrees, projectKey, primarySpace, rememberWorktrees, consumeProjectRequest, mergeBindings } from "./project-bindings.js";
-import { clean, tabTitle } from "./tab-title.js";
+import { clean, tabTitle, runningCommand } from "./tab-title.js";
 import { homeTab, retainSpace, sessionTabs } from "./space-home.js";
 import { projectActive, sessionTime, staleSession } from "./session-time.js";
 import { RetainedParts } from "./retained-parts.js";
@@ -39,11 +39,11 @@ const workingSweep = (id, phase, width, color) => {
       .child(svg("mods/agent-columns-spaces/working-sweep.svg").size_full().text_color(color)));
 };
 // Small clickable glyph; stops the click so the row behind it doesn't also fire.
-const btn = (id, icon, fn) => div().id(id).flex_none().size(22).flex().items_center().justify_center().rounded(6)
+const btn = (id, icon, fn, folder = "workspace-chrome") => div().id(id).flex_none().size(22).flex().items_center().justify_center().rounded(6)
   .text_color(theme().muted).cursor_pointer().hover((s) => s.bg(theme().hover).text_color(theme().foreground))
-  .child(svg(`mods/workspace-chrome/${icon}.svg`).size(13))
+  .child(svg(`mods/${folder}/${icon}.svg`).size(13))
   .on_click((_e, cx) => { cx.stop_propagation(); fn(); });
-const paneTitle = (p) => clean(p.title) || p.program?.name || "Terminal";
+const paneTitle = (p, terminal) => (!p.program?.agent && !p.status && runningCommand(terminal)) || clean(p.title) || p.program?.name || "Terminal";
 const roleTitle = (title, p, raw) => {
   const role = raw.get(p?.terminal)?.labels?.role?.trim();
   return role && !title.startsWith(`${role}：`) && !title.startsWith(`${role}:`) ? `${role}：${title}` : title;
@@ -183,12 +183,16 @@ export default class SpacesTabs extends View {
     if (shared("workspace.project-owner") !== this.projectOwner) return;
     const all = panes();
     const rawList = terminals();
+    const focus = focused();
+    const view = shared("agent-columns.view") ?? "directory";
+    const focusKey = JSON.stringify([focus?.shown, focus?.terminal, focus?.agent, focus?.pane, focus?.tab, focus?.space]);
     const sig = JSON.stringify([
       all.map(p => [p.pane, p.tab, p.title, p.focused, p.status, p.branch, p.workspaceFolder]),
       spaces().map(s => [s.id, s.name, s.active, s.tabs.map(t => [t.id, t.name, t.named, t.status, t.active])]),
-      rawList.map(t => [t.address, t.parent, t.status, t.status_ms]),
+      rawList.map(t => [t.address, t.parent, t.status, t.status_ms, runningCommand(t)]),
+      view, focusKey, this.bindingText,
     ]);
-    if (sig === this.publishSig) return;
+    if (sig === this.publishSig && (!this.pendingLabelNames || Date.now() - (this.labelAt ?? 0) < 2000)) return;
     this.publishSig = sig;
     const activeSpace = spaces().find(space => space.active);
     const activePane = all.find(pane => pane.focused);
@@ -202,7 +206,7 @@ export default class SpacesTabs extends View {
     const labels = Object.fromEntries(spaces().flatMap(space => space.tabs.map(tab => {
       const mine = all.filter(p => p.tab === tab.id);
       const status = [tab.status, ...mine.map(p => stateOf(p, raw.get(p.terminal)))].sort((a, b) => (rank[b] ?? 0) - (rank[a] ?? 0))[0];
-      return [tab.id, { name: tabTitle(tab, all), status: status ?? null }];
+      return [tab.id, { name: tabTitle(tab, all, raw), status: status ?? null }];
     })));
     // A name that changes with a running timer would re-render every mod each tick; statuses publish at once.
     const statusOf = JSON.stringify(Object.fromEntries(Object.entries(labels).map(([id, label]) => [id, label.status])));
@@ -213,7 +217,20 @@ export default class SpacesTabs extends View {
       this.labelAt = Date.now();
       setShared("workspace.tab-labels", labels);
     }
+    this.pendingLabelNames = nameOf !== this.labelNames;
     const groups = groupPaths(spaces(), all, this.bindings, raw);
+    const target = focus?.shown || focus?.terminal || focus?.agent;
+    const selected = groups.find(group => target && group.entries.some(entry => entry.members.some(pane => pane.terminal === target)))
+      ?? groups.find(group => focus?.pane && group.entries.some(entry => entry.members.some(pane => pane.pane === focus.pane)));
+    const scope = {
+      roomKey: selected?.projectKey ?? null, space: selected?.space.id ?? focus?.space ?? null, view, focusKey,
+      terminals: selected ? scopedTerminals(selected, view, focus, raw) : [],
+    };
+    const scopeKey = JSON.stringify(scope);
+    if (scopeKey !== this.officeScope) {
+      this.officeScope = scopeKey;
+      setShared("workspace.office-scope", { ...scope, key: scopeKey });
+    }
     const snapshot = groups.map(group => ({
       id: group.id, projectKey: group.projectKey, name: group.name, folder: group.folder, machine: group.machine, duplicateOf: group.duplicateOf,
       target: { space: group.space.id },
@@ -357,7 +374,6 @@ export default class SpacesTabs extends View {
     const activeOffice = Array.isArray(officeRooms) ? officeRooms.find(room => room.active)?.id : null;
     const hoveredOffice = shared("layout") === "office" ? shared("agent-office.hovered-project") : null;
     const states = new Map(all.map(p => [p.pane, stateOf(p, raw.get(p.terminal))]));
-    const allSpacesFolded = spaces().length > 0 && spaces().every(space => folded[space.id]);
     const now = Date.now();
     const sweepWidth = Math.max(0, (this.width ?? 320) - 16);
     this.hasWorking = false;
@@ -380,8 +396,8 @@ export default class SpacesTabs extends View {
         .child(h_flex().flex_1().h(24).px(2).py(2).gap(2).rounded(6).bg(t.raised).accessibility_label("列表组织方式")
           .child(option("directory", "目录")).child(option("team", "Team")).child(option("default", "默认")));
     };
-    const focusedPane = all.find(p => p.focused);
-    const focusedTerminal = focusedPane?.terminal ?? null;
+    const focus = focused();
+    const focusedTerminal = focus?.shown || focus?.terminal;
     const foldKey = (node, group) => `${group.id}::${node.kind}::${node.key}`;
     const nodeWorking = node => node.kind === "agent"
       ? (states.get(node.agent.pane.pane) === "working" || node.children.some(nodeWorking))
@@ -409,27 +425,27 @@ export default class SpacesTabs extends View {
     // Continuous block background: the weak-highlight block keeps only its outer corners; the
     // focused row's full-width bar stays straight.
     const roundRow = (el, corner) => corner === "top" ? el.rounded_t(6) : corner === "bottom" ? el.rounded_b(6) : corner === "single" ? el.rounded(6) : el;
-    // One agent leaf: the focused row keeps a full-width highlight; rows inside the focused
-    // block get a weak wash. No border, left block, ring or multi-select marker.
+    // Exact focus uses a marker; logical membership uses a neutral wash.
     const agentRow = (agent, group, depth, inBlock, childrenCount, isLast, trunks, closed, hasWorking, onToggle, corner) => {
       const p = agent.pane;
       const status = states.get(p.pane);
       const stale = staleSession(raw.get(p.terminal)?.status_ms ?? coreState(p.terminal)?.since, now);
       const isAgent = Boolean(p.program?.agent || status);
-      const isFocused = agent.terminal === focusedTerminal;
-      const title = roleTitle(paneTitle(p), p, raw);
+      const isFocused = agent.terminal === focusedTerminal && (!focus?.pane || focus.shown || focus.pane === p.pane);
+      const title = roleTitle(paneTitle(p, raw.get(p.terminal)), p, raw);
       const indent = hangX(depth);
       const roundCorner = isFocused ? "none" : (inBlock ? corner : "single");
-      const bg = isFocused ? t.selected : inBlock ? t.accent + "14" : status === "done" ? t.done + "18" : t.chrome + "00";
+      const bg = isFocused ? t.selected : inBlock ? t.foreground + "04" : status === "done" ? t.done + "18" : t.chrome + "00";
       const lead = depth === 0 ? (childrenCount > 0
         ? div().size(14).flex_none().flex().items_center().justify_center().text_color(t.muted).cursor_pointer()
             .tooltip(closed ? "展开 Team" : "折叠 Team").on_click((_e, cx) => { cx.stop_propagation(); onToggle(); })
             .child(svg(`mods/workspace-chrome/chevron-${closed ? "right" : "down"}.svg`).size(12))
         : div().size(14).flex_none()) : null;
       return roundRow(h_flex().id(`agent-${group.id}-${p.pane}`).relative().w_full().h(30).flex_none().items_center().gap(4).pl(indent).pr(8), roundCorner)
-        .bg(bg).hover((s) => s.bg(isFocused ? t.selected : inBlock ? t.accent + "1e" : t.hover)).cursor_pointer()
+        .bg(bg).hover((s) => s.bg(isFocused ? t.selected : t.hover)).cursor_pointer()
         .when(status === "working" || (closed && hasWorking), el => el.child(this.sweep(`sweep-agent-${p.pane}`, sweepWidth, t.working)))
         .children(treeLines(depth, isLast, trunks))
+        .when(isFocused, el => el.child(div().id(`current-marker-${p.pane}`).absolute().left(0).top(5).bottom(5).w(2).rounded(1).bg(t.accent)))
         .when(Boolean(lead), el => el.child(lead))
         .on_hover((hovered, cx) => this.parts.hover(`time-agent-${group.id}-${p.pane}`, hovered, cx))
         .on_click(event => { restoreZoom(agent.tab.id, p.pane, p.terminal); run("space.select", { id: group.space.id }); run("tab.select", { id: agent.tab.id }); run("pane.focus", { pane: p.pane }); if (event.click_count === 2 && isAgent) maximizePane(p.pane); })
@@ -438,12 +454,13 @@ export default class SpacesTabs extends View {
         .child(this.parts.element(`body-agent-${group.id}-${p.pane}`, "body", () => h_flex().size_full().items_center().gap(4)
           .when(Boolean(p.terminal && raw.get(p.terminal) && isAgent), el => el.child(div().id(`role-agent-${p.pane}`).size(13).flex_none().tooltip(raw.get(p.terminal).parent ? `子 Agent · 父级：${raw.get(p.terminal).parent}` : "主 Agent")
             .child(svg(`mods/agent-columns-spaces/agent-chat-${raw.get(p.terminal).parent ? "worker" : "lead"}.svg`).size(13).text_color(raw.get(p.terminal).parent ? t.muted : t.accent))))
-          .when(Boolean(p.terminal && isAgent), el => el.child(div().id(`id-agent-${p.pane}`).max_w(70).flex_none().truncate().text_size(9).line_height(12).text_color(t.working).tooltip(p.terminal).child(p.terminal)))
-          .child(div().id(`label-agent-${p.pane}`).min_w(0).flex_shrink_1().truncate().text_size(12).line_height(16).text_color(stale ? t.dim : isFocused ? t.foreground : t.muted)
+          .when(Boolean(p.terminal && isAgent), el => el.child(div().id(`id-agent-${p.pane}`).max_w(70).flex_none().truncate().text_size(9).line_height("12px").text_color(t.working).tooltip(p.terminal).child(p.terminal)))
+          .child(div().id(`label-agent-${p.pane}`).min_w(0).flex_1().truncate().text_size(12).line_height("16px").text_color(isFocused ? t.foreground : stale ? t.dim : t.muted)
             .tooltip(status === "done" ? `${title} · 已完成，待查看` : title).child(title))
           .when(Boolean(p.workspaceFolder) && p.workspaceFolder !== p.gitTree?.path, el => el.child(folderBadge(p.workspaceFolder, stale)))
           .when(Boolean(p.worktree), el => el.child(div().id(`branch-agent-${p.pane}`).size(11).flex_none().tooltip(worktreeTooltip(p.worktree)).child(svg("mods/workspace-chrome/git-branch.svg").size(11).text_color(stale ? t.dim : t.muted))))
-          .child(div().flex_1().min_w(0)), el => el.w_full().h(24).flex_1().min_w(0), JSON.stringify([this.parts.signature, p.terminal, title, isAgent, Boolean(raw.get(p.terminal)), raw.get(p.terminal)?.parent, stale, isFocused, p.workspaceFolder, p.gitTree?.path, p.worktree, status === "done"])))
+          , el => el.w_full().h(24).flex_1().min_w(0), JSON.stringify([this.parts.signature, p.terminal, title, isAgent, Boolean(raw.get(p.terminal)), raw.get(p.terminal)?.parent, stale, isFocused, p.workspaceFolder, p.gitTree?.path, p.worktree, status === "done"])))
+        .when(isFocused, el => el.child(div().id(`current-agent-${p.pane}`).flex_none().text_size(9).text_color(t.accent).tooltip("当前激活的会话").child("当前")))
         .when(childrenCount > 1, el => el.child(div().flex_none().px(5).py(2).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).tooltip(`${childrenCount} 成员`).child(String(childrenCount))))
         .child(this.parts.element(`time-agent-${group.id}-${p.pane}`, "time", entry => h_flex().w(60).h(22).flex_none().relative().items_center().justify_end().gap(2)
           .when(!entry.hovered && status === "done", el => el.child(div().text_size(10).text_color(t.foreground).tooltip("已完成，待查看").child("✓")))
@@ -456,13 +473,13 @@ export default class SpacesTabs extends View {
       const key = foldKey(node, group);
       const closed = groupFolded[key] || foldAll;
       const isDirectory = node.kind === "directory";
-      const title = isDirectory ? node.name : (labels[node.tab.id]?.name ?? tabTitle(node.tab, all));
+      const title = isDirectory ? node.name : (labels[node.tab.id]?.name ?? tabTitle(node.tab, all, raw));
       const hasWorking = nodeWorking(node);
       const indent = hangX(depth);
       const countText = node.children.length;
       const roundCorner = inBlock ? corner : "single";
       return roundRow(h_flex().id(`grp-${group.id}-${node.kind}-${node.key}`).relative().w_full().h(30).flex_none().pl(indent).pr(8).items_center().gap(5), roundCorner)
-        .bg(inBlock ? t.accent + "14" : t.chrome + "00").hover((s) => s.bg(inBlock ? t.accent + "1e" : t.hover)).cursor_pointer()
+        .bg(inBlock ? t.foreground + "04" : t.chrome + "00").hover((s) => s.bg(t.hover)).cursor_pointer()
         .tooltip(isDirectory ? (node.worktree ? `${node.path}\n${worktreeTooltip(node.worktree)}` : node.path) : `${node.tab.id} · ${title}`)
         .when(closed && hasWorking, el => el.child(this.sweep(`sweep-grp-${key}`, sweepWidth, t.working)))
         .children(treeLines(depth, isLast, trunks))
@@ -519,15 +536,15 @@ export default class SpacesTabs extends View {
         .on_click((_event, cx) => { cx.stop_propagation(); this.cycleFold(); })
         .child(div().id("spaces-title").flex_1().h_full().flex().items_center().child("Spaces")
           .on_click((_event, cx) => { cx.stop_propagation(); this.cycleFold(); }))
-        .child(btn("fold-spaces", allSpacesFolded ? "chevron-right" : "chevron-down", () => this.cycleFold())
-          .tooltip(foldHint))
+        .child(btn("fold-spaces", foldStep === 2 ? "unfold-vertical" : "fold-vertical", () => this.cycleFold(), "agent-columns-spaces")
+          .tooltip(foldHint).role("button").accessibility_label(foldHint))
         .child(btn("new-space", "plus", () => openOverlay({ mod: "space-folders", kind: "dialog", width: 560, height: 500, props: { machine: spaces().find(space => space.active)?.machine } }))))
       .child(modeBar())
       .child(v_flex().id("spaces-list").w_full().flex_1().min_h(0).overflow_y_scrollbar().children(groups.map((group, i) => {
         const recent = projectActive(group.space, all, states, raw, coreState, now);
         const hasSessions = sessionTabs(group.space, all).length > 0;
         return v_flex().id(`space-card-${group.id}`).relative().w_full().mb(4).rounded(6)
-          .bg(group.id === hoveredOffice ? t.hover : group.id === activeOffice ? t.selected : t.chrome)
+          .bg(t.chrome)
           .when(this.draggingSpace && this.pressedSpace === group.id, el => el.opacity(0.5))
           .when(this.draggingSpace && this.overSpace === group.id && this.pressedSpace !== group.id, el => el.child(div().absolute().left(4).right(4).when(this.dropAfter, line => line.bottom(0)).when(!this.dropAfter, line => line.top(0)).h(2).bg(t.accent)))
           .on_mouse_move((event, cx) => {
@@ -557,7 +574,7 @@ export default class SpacesTabs extends View {
             cx.notify();
           })
           .children([
-        div().relative().w_full().h(34).flex_none().rounded(6).bg(t.chrome + "00").hover(s => s.bg(t.hover))
+        div().relative().w_full().h(34).flex_none().rounded(6).bg(group.id === hoveredOffice ? t.hover : group.id === activeOffice ? t.selected : t.chrome + "00").hover(s => s.bg(t.hover))
           .on_hover((hovered, cx) => this.parts.hover(`body-space-${group.id}`, hovered, cx))
           .when(Boolean(folded[group.id]) && group.entries.some(entry => entry.members.some(pane => states.get(pane.pane) === "working")), el => el.child(this.sweep(`sweep-space-${group.id}`, sweepWidth, t.working)))
           .child(this.parts.element(`body-space-${group.id}`, "body", entry => h_flex().id(`folder-${group.id}`).relative().w_full().h(34).items_center().gap(7).px(8).py(6).rounded(6)
@@ -598,7 +615,9 @@ export default class SpacesTabs extends View {
             .child(div().id(`manage-folders-${group.id}`).text_size(10).text_color(t.dim).cursor_pointer().tooltip("管理 Space 文件夹")
               .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
               .on_click((_event, cx) => { cx.stop_propagation(); openOverlay({ mod: "space-folders", kind: "dialog", width: 560, height: 500, props: { edit: true, space: group.space.id } }); })
-              .child(`${group.binding.folders?.length ?? 1}目录`)))
+              .child(`${group.binding.folders?.length ?? 1}目录`))
+            .child(btn(`new-session-${group.id}`, "plus", () => openOverlay({ mod: "space-home", kind: "dialog", width: 860, height: 680, props: { launcher: true, space: group.space.id } }))
+              .on_mouse_down("left", (_event, cx) => cx.stop_propagation()).tooltip("新建会话").role("button").accessibility_label(`在 ${group.name} 新建会话`)))
           , el => el.w_full().h(34), JSON.stringify([this.parts.signature, group.name, group.machine, group.folder, group.binding.folders?.map(folder => folder.path), group.space.tabs.map(tab => tab.id), Boolean(folded[group.id]), hasSessions, recent, this.focusedDrag === group.id, spaceColor(group.space, i)]))),
         ...(folded[group.id] ? [] : spaceNodes(group)).flatMap((node, ni) => renderNode(node, group, 0, nodeContains(node, focusedTerminal), ni === spaceNodes(group).length - 1)),
       ]); })));

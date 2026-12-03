@@ -8,9 +8,9 @@ function load(file, exports, imports = {}) {
   return new Function(...Object.keys(imports), `${source}\nreturn {${exports}};`)(...Object.values(imports));
 }
 const home = load('space-home.js', 'homeTab,sessionTabs,retainSpace');
-const rules = load('project-bindings.js', 'resolveProject,readWorktrees,primarySpace,rememberWorktrees,consumeProjectRequest,mergeBindings,projectKey,bindingFor,worktreeFor', home);
-const groups = load('path-groups.js', 'groupPaths,parentAgent', { ...home, ...rules });
-const titles = load('tab-title.js', 'clean,tabTitle');
+const rules = load('project-bindings.js', 'normalizePath,resolveProject,readWorktrees,primarySpace,rememberWorktrees,consumeProjectRequest,mergeBindings,projectKey,bindingFor,worktreeFor', home);
+const groups = load('path-groups.js', 'groupPaths,parentAgent,scopedTerminals', { ...home, ...rules });
+const titles = load('tab-title.js', 'clean,tabTitle,runningCommand');
 
 // Existing three-folder, non-Git binding schema; no dependency on these paths existing on the test host.
 const paths = ['/home/fixture/Documents/workspace', '/home/fixture/Documents', '/home/fixture/Downloads'];
@@ -37,6 +37,7 @@ function harness({ machine = null, saved = fixture(machine), readFailure, failRe
     Date: class extends Date { static now() { return clock; } },
     props: () => props, placement: () => null, blockCollapsed: () => false,
     spaces: () => scene, panes: () => panes, terminals: () => [{ address: 'terminal', cwd: paths[0] }],
+    focused: () => ({ space: 'calvin', tab: 'session', pane: 'target', terminal: 'terminal' }),
     machines: () => [{ name: machine, layout: 'ready' }],
     shared: key => state.get(key), setShared: (key, value) => { state.set(key, value); },
     appHome: () => '/fixture', home: () => paths[0],

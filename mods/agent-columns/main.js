@@ -93,6 +93,8 @@ const icon = (program, size = 18) => program?.key === "omp"
   : program?.icon
     ? (program.tint ? svg(program.icon).text_color(C.ink) : image(program.icon)).size(size).flex_none()
     : div().size(size).rounded(4).bg(C.violet);
+const attention = id => div().id(id).absolute().left(0).top(0).size_full().rounded(5).bg("#facc15").opacity(0.12)
+  .loop("opacity", { from: 0.12, to: 0.42, period: 2000, easing: "ease-in-out" });
 const agentTitle = (a) => a.title && (/^\d+$/.test(a.tab_name) || a.tab_name === a.program?.name)
   ? a.title : a.tab_name || a.title || "Agent";
 
@@ -167,9 +169,10 @@ export default class Board extends View {
     const active = status === "working" && focused()?.terminal === a.address;
     const elapsed = status === "working"
       ? `${approximate ? "~" : ""}${duration(Date.now() - since)}` : unreadDone ? "已完成 · 待查看" : state.label;
-    return h_flex().id(`agent-${a.address}`).w_full().h(60).flex_none().rounded(7).overflow_hidden()
+    return h_flex().id(`agent-${a.address}`).relative().w_full().h(60).flex_none().rounded(7).overflow_hidden()
       .bg(active ? theme().selected : unreadDone ? theme().done + "18" : theme().chrome).cursor_pointer().hover(s => s.bg(theme().hover))
       .on_click(event => { restoreZoom(a.tab, a.pane, a.address); run("agent.focus", { terminal: a.address }); if (event.click_count === 2) maximizePane(a.pane); })
+      .when(status === "blocked", el => el.child(attention(`agent-attention-${a.address}`)))
       .child(v_flex().flex_1().min_w(0).px(10).py(7).gap(4)
         .child(h_flex().items_center().gap(6)
           .child(icon(a.program, 14).tooltip(`${a.program?.name ?? "Agent"} · ${a.address}${me?.parent ? ` · sub-agent of ${parent?.tab_name ?? me.parent}` : ""}`))
@@ -278,10 +281,11 @@ export default class Board extends View {
           setShared("agent-columns.sections-folded", { ...current, [state.key]: !current[state.key] });
         };
         return v_flex().w_full().min_w(0).flex_none().gap(6)
-          .child(h_flex().id(`section-${state.key}`).h(25).flex_none().items_center().gap(7).px(2).rounded(5).cursor_pointer()
+          .child(h_flex().id(`section-${state.key}`).relative().overflow_hidden().h(25).flex_none().items_center().gap(7).px(2).rounded(5).cursor_pointer()
             .tooltip(folded[state.key] ? "点击标题展开分组" : "点击标题折叠分组").hover(style => style.bg(theme().hover))
             .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
             .on_click((_event, cx) => { cx.stop_propagation(); toggleSection(); })
+            .when(state.key === "blocked" && cards.length > 0, el => el.child(attention("section-attention-blocked")))
             .child(dot(state.color, 7))
             .child(div().id(`section-title-${state.key}`).flex_1().h_full().flex().items_center().text_size(12).font_semibold().text_color(C.ink).child(state.label)
               .on_click((_event, cx) => { cx.stop_propagation(); toggleSection(); }))

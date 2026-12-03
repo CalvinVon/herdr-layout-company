@@ -8,14 +8,14 @@
 // Hover anyone to see what they're working on; click them to go to their terminal.
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { Scrollbar, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
-import { agents, terminals, spaces, panes, shared, setShared, focused, run, exec, appHome, readTextFile, writeTextFile, openOverlay, machines, window, settings } from "herdr";
+import { agents, terminals, spaces, panes, shared, setShared, focused, run, exec, appHome, readTextFile, writeTextFile, openOverlay, machines, settings } from "herdr";
 import * as A from "./art.js";
 import * as D from "./decor.js";
 import * as T from "./themes.js";
 import { ProjectSelection, projectRooms, roomState, ROOM_STATE_KEYS } from "./projects.js";
 import * as S from "./wall-services.js";
 import { artifactOwner, verifyArtifactOwners } from "./artifacts.js";
-import { groupPaths, scopedTerminals } from "../agent-columns-spaces/path-groups.js";
+import { openPublication } from "./publications.js";
 
 // Location is rounded before requesting the current conditions from Open-Meteo.
 const WEATHER = true;
@@ -134,10 +134,8 @@ export default class Office extends View {
       const active = globalThis.window.is_window_active();
       const resumed = active && !this.wallWindowActive;
       this.wallWindowActive = active;
-      const focus = focused();
-      const hasFocus = focus?.terminal || focus?.agent || focus?.pane || focus?.tab;
-      const key = hasFocus ? JSON.stringify([focus?.shown, focus?.terminal, focus?.agent, focus?.pane, focus?.tab, focus?.space]) : this.wallFocusKey;
-      const changed = hasFocus && key !== this.wallFocusKey;
+      const key = this.currentWallScope().key;
+      const changed = key !== this.wallFocusKey;
       const request = shared("office-wall.remove-request");
       const removal = request?.token !== undefined && request.token !== this.wallLastRequest;
       if (!changed && !resumed && !removal) return;
@@ -145,6 +143,7 @@ export default class Office extends View {
         this.wallFocusKey = key;
         this.wallGoal = null;
         this.wallTasks = [];
+        this.wallTasksScopeKey = null;
         this.wallExtras = Object.fromEntries(Object.entries(this.wallPublications).map(([room, cards]) => [room, [...cards]]));
         cx.notify();
       }
@@ -189,6 +188,36 @@ export default class Office extends View {
   async close() {
     this.wallClosed = true;
     if (this.wallDir) await exec("rm", ["-rf", this.wallDir]);
+  }
+
+  currentWallScope(project = this.currentProject) {
+    const scope = shared("workspace.office-scope"), focus = focused();
+    const view = shared("agent-columns.view") ?? "directory";
+    const focusKey = JSON.stringify([focus?.shown, focus?.terminal, focus?.agent, focus?.pane, focus?.tab, focus?.space]);
+    const valid = scope?.view === view && scope.focusKey === focusKey && !project?.machine
+      && scope.roomKey === project?.projectKey && scope.space === project?.id && Array.isArray(scope.terminals);
+    return { key: valid ? scope.key : JSON.stringify([null, project?.id, view, focusKey]), roomKey: valid ? scope.roomKey : null,
+      space: valid ? scope.space : null, view, terminals: new Set(valid ? scope.terminals : []) };
+  }
+
+  projectCardsFor(project = this.currentProject) {
+    const roomKey = project?.projectKey;
+    const pins = this.wallPins[roomKey] ?? [];
+    const services = [...Object.values(this.wallCards[roomKey] ?? {}), ...(this.wallExtras[roomKey] ?? [])]
+      .map(card => ({ ...card, qr: card.qr ?? pins.find(pin => pin.id === card.id)?.qr }));
+    return S.orderWallCards([...services, ...pins.filter(pin => !services.some(card => card.id === pin.id))]);
+  }
+
+  wallCardsFor(project = this.currentProject, cards = this.projectCardsFor(project)) {
+    const roomKey = project?.projectKey, scope = this.currentWallScope(project), records = terminals();
+    return cards.filter(card => {
+      if (card.kind === "file") {
+        const owner = artifactOwner(card, project, records, this.wallIdentities);
+        return owner ? scope.terminals.has(owner) : true;
+      }
+      if (card.kind === "goal") return scope.terminals.has(card.id.slice("goal:".length));
+      return !this.wallCards[roomKey]?.[card.id] || scope.terminals.has(card.id);
+    });
   }
 
   refreshWall(cx) {
@@ -246,8 +275,12 @@ export default class Office extends View {
           if (!address || address.includes("/") || agentAddresses.has(address) || !terminal) continue;
           const foreground = S.serviceForeground(terminal);
           const previous = this.wallCards[room.projectKey]?.[address];
+          if (terminal.state === "finished") { if (previous) delete this.wallCards[room.projectKey][address]; continue; }
           if (!foreground) {
-            if (previous) this.wallCards[room.projectKey][address] = { ...previous, status: "unknown" };
+            if (previous) {
+              if (terminal.foreground) delete this.wallCards[room.projectKey][address];
+              else this.wallCards[room.projectKey][address] = { ...previous, status: "unknown" };
+            }
             continue;
           }
           if (this.wallDismissed[`${room.projectKey}:${address}`] === foreground.signature) continue;
@@ -255,7 +288,10 @@ export default class Office extends View {
         }
         const ready = machines().find(machine => machine.name == null)?.layout === "ready";
         for (const cards of Object.values(this.wallCards)) for (const [address, card] of Object.entries(cards)) {
-          if (!byAddress.has(address)) cards[address] = S.reconcileService(card, ready ? { stopped: true } : { complete: false });
+          if (!byAddress.has(address) || byAddress.get(address).state === "finished") {
+            if (ready || byAddress.get(address)?.state === "finished") delete cards[address];
+            else cards[address] = S.reconcileService(card, { complete: false });
+          }
         }
         const offset = (this.wallOffset ?? 0) % Math.max(candidates.length, 1);
         const batch = candidates.slice(offset).concat(candidates.slice(0, offset)).slice(0, 4);
@@ -271,11 +307,18 @@ export default class Office extends View {
         }));
         if (this.wallClosed) return;
         const latest = shared("workspace.office-groups");
+        const currentRecords = new Map(terminals().map(terminal => [terminal.address, terminal]));
         for (const item of results) {
           if (!Array.isArray(latest) || !latest.some(room => !room.machine && room.projectKey === item.room && room.members?.some(member => member.terminal === item.member.terminal))) continue;
           const address = item.member.terminal;
           const cards = this.wallCards[item.room] ??= {};
           const previous = cards[address];
+          const current = currentRecords.get(address), foreground = S.serviceForeground(current);
+          if (!current || current.state === "finished" || current.foreground && !foreground) {
+            if (previous && (current || ready)) delete cards[address];
+            continue;
+          }
+          if (foreground?.signature !== item.foreground.signature) { if (previous) cards[address] = { ...previous, status: "unknown" }; continue; }
           if (item.error) { if (previous) cards[address] = { ...previous, status: "unknown" }; continue; }
           if (!item.parsed && !item.qr) { if (previous && !item.data.complete) cards[address] = { ...previous, status: "unknown" }; continue; }
           const urls = item.parsed?.urls ?? [];
@@ -287,16 +330,11 @@ export default class Office extends View {
           }
           else cards[address] = observation;
         }
-        let focus = focused();
+        const focus = focused(), scope = this.currentWallScope();
         let goal = S.activeSessionGoal(Array.isArray(latest) ? latest : [], agents(), focus);
+        if (!goal || !scope.terminals.has(goal.card.id.slice("goal:".length))) goal = null;
         const raw = new Map(terminals().map(terminal => [terminal.address, terminal]));
-        const view = shared("agent-columns.view") ?? "directory";
-        const focusKey = JSON.stringify([focus?.shown, focus?.terminal, focus?.agent, focus?.pane, focus?.tab, focus?.space]);
-        const group = groupPaths(spaces(), panes(), shared("workspace.project-bindings") ?? {}, raw)
-          .find(item => !item.binding.machine && item.entries.some(entry => entry.members.some(pane =>
-            pane.pane === focus?.pane || pane.terminal === focus?.terminal || pane.terminal === focus?.shown || pane.terminal === focus?.agent)));
-        const scope = group ? scopedTerminals(group, view, focus, raw) : [];
-        const pidByTerminal = new Map(scope.flatMap(address => {
+        const pidByTerminal = new Map([...scope.terminals].flatMap(address => {
           const pid = raw.get(address)?.foreground?.pid;
           return pid == null ? [] : [[address, String(pid)]];
         }));
@@ -304,23 +342,24 @@ export default class Office extends View {
         if (!pids.length) this.wallTasks = [];
         else {
           const request = await exec("node", [`${appHome()}/mods/agent-office/session-goal.cjs`, ...pids]);
-          const currentFocus = focused();
-          const currentFocusKey = JSON.stringify([currentFocus?.shown, currentFocus?.terminal, currentFocus?.agent, currentFocus?.pane, currentFocus?.tab, currentFocus?.space]);
-          if (request.code === 0 && currentFocusKey === focusKey) {
+          if (this.wallClosed) return;
+          if (this.currentWallScope().key !== scope.key || [...pidByTerminal].some(([address, pid]) => String(terminals().find(terminal => terminal.address === address)?.foreground?.pid) !== pid)) {
+            this.wallRefreshPending = true;
+            return;
+          }
+          if (request.code === 0) {
             const state = JSON.parse(request.stdout);
-            this.wallTasks = scope.flatMap(address => (state[pidByTerminal.get(address)]?.todo ?? []).map(task => ({
+            this.wallTasks = [...scope.terminals].flatMap(address => (state[pidByTerminal.get(address)]?.todo ?? []).map(task => ({
               ...task, text: `${address}: ${task.text}`,
             })));
             const goalPid = goal && pidByTerminal.get(goal.card.id.slice("goal:".length));
             const text = goalPid && state[goalPid]?.text;
             if (typeof text === "string" && text.length >= 4) goal.card = { ...goal.card, text, source: "当前请求" };
           }
-          focus = currentFocus;
-          const current = S.activeSessionGoal(shared("workspace.office-groups") ?? [], agents(), focus);
-          if (current?.card.id !== goal?.card.id) goal = current;
         }
+        this.wallTasksScopeKey = scope.key;
         if (goal) goal.card = { ...goal.card, tasks: this.wallTasks };
-        if (goal || focus?.terminal || focus?.agent) this.wallGoal = goal;
+        this.wallGoal = goal;
         if (this.wallGoal && this.wallDismissed[`${this.wallGoal.roomKey}:${this.wallGoal.card.id}`] === this.wallGoal.card.text) this.wallGoal = null;
         this.wallExtras = Object.fromEntries(Object.entries(this.wallPublications).map(([room, cards]) => [room, [...cards]]));
         if (this.wallGoal) (this.wallExtras[this.wallGoal.roomKey] ??= []).push(this.wallGoal.card);
@@ -330,10 +369,14 @@ export default class Office extends View {
           this.todoState = todoState;
           if (todo.length) this.todoScroll.scroll_to_item(S.todoAnchor(todo), "top");
         }
-        const roomKeys = new Set([...Object.keys(this.wallCards), ...Object.keys(this.wallExtras)]);
-        const visible = Object.fromEntries([...roomKeys].map(room => [room, S.orderWallCards([...Object.values(this.wallCards[room] ?? {}).map(({ signature, complete, ...card }) => card), ...(this.wallExtras[room] ?? [])])]));
+        const project = this.currentProject;
+        const visible = project?.projectKey ? { [project.projectKey]: this.wallCardsFor(project).map(({ signature, complete, ...card }) => card) } : {};
+        const records = terminals();
+        visible._workstationFiles = Object.fromEntries(rooms.map(room => [room.id,
+          this.projectCardsFor(room).filter(card => artifactOwner(card, room, records, this.wallIdentities)),
+        ]));
         this.wallError = results.some(item => item.error) || this.wallPublicationError ? "部分内容读取失败" : null;
-        const state = JSON.stringify([visible, this.wallError]);
+        const state = JSON.stringify([visible, this.wallError, this.todoState]);
         const changed = state !== this.wallState;
         this.wallState = state;
         visible._updatedAt = Date.now();
@@ -359,12 +402,9 @@ export default class Office extends View {
   }
 
   openWallFile(card, cx) {
-    const path = typeof card === "string" ? card : card.path;
-    if (typeof path !== "string" || !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(path)) return;
-    const platform = window()?.platform, command = platform === "windows" ? "rundll32" : platform === "macos" ? "open" : "xdg-open";
-    const args = platform === "windows" ? ["url.dll,FileProtocolHandler", path] : [path];
+    const project = this.currentProject;
     cx.spawn(async cx => {
-      try { const result = await exec(command, args); if (result.code !== 0) throw new Error(result.stderr || "打开失败"); }
+      try { await openPublication(card, project); }
       catch (error) { this.wallError = `打开文件失败：${String(error)}`; cx.notify(); }
     });
   }
@@ -381,7 +421,7 @@ export default class Office extends View {
   openWallGoal(card) {
     const project = this.currentProject;
     openOverlay({ mod: "office-wall", kind: "dialog", width: 760, height: 650, props: {
-      roomKey: project.projectKey, roomName: project.name, services: [card], detailId: card.id,
+      roomKey: project.projectKey, roomName: project.name, space: project.id, services: [card], detailId: card.id,
     } });
   }
 
@@ -518,11 +558,10 @@ export default class Office extends View {
     const deskCount = Math.max(MIN_DESKS, here.length);
     const g = (this.g = this.geometry(W, H, deskCount));
     A.setScale(g.P);
-    const wallServices = [...Object.values(this.wallCards[project.projectKey] ?? {}), ...(this.wallExtras[project.projectKey] ?? [])];
-    const wallPinned = Array.isArray(this.wallPins[project.projectKey]) ? this.wallPins[project.projectKey] : [];
-    const wallCards = [...wallServices, ...wallPinned.filter(pin => !wallServices.some(card => card.id === pin?.id))];
+    const projectCards = this.projectCardsFor(project);
+    const wallCards = this.wallCardsFor(project, projectCards);
     this.artifactFiles = new Map();
-    for (const card of wallCards) {
+    for (const card of projectCards) {
       const owner = artifactOwner(card, project, all, this.wallIdentities);
       if (!owner) continue;
       if (!this.artifactFiles.has(owner)) this.artifactFiles.set(owner, []);
@@ -643,15 +682,13 @@ export default class Office extends View {
       remotes.length ? [158, D.videoWall(0, 0, h, remotes)] : [120, D.windowPane(0, 0, 120, h, s, weather, false)],
     ];
     const roomKey = this.currentProject?.projectKey;
-    const pinnedCards = Array.isArray(this.wallPins[roomKey]) ? this.wallPins[roomKey] : [];
-    const serviceCards = [...Object.values(this.wallCards[roomKey] ?? {}), ...(this.wallExtras[roomKey] ?? [])].map(card => ({ ...card, qr: card.qr ?? pinnedCards.find(pin => pin?.id === card.id)?.qr }));
-    const wallCards = S.orderWallCards([...serviceCards, ...pinnedCards.filter(pin => !serviceCards.some(card => card.id === pin?.id))]);
+    const wallCards = this.wallCardsFor();
     const serviceTiles = wallCards.filter(card => card.kind !== "goal" && card.kind !== "file");
     const fileCards = wallCards.filter(card => card.kind === "file");
     const goal = wallCards.find(card => card.kind === "goal");
     const boardWidth = 412 + serviceTiles.length * 190;
     const boardHeight = Math.min(h + 10, g.wallBottom - 40);
-    const tasks = this.wallTasks;
+    const tasks = this.wallTasksScopeKey === this.currentWallScope().key ? this.wallTasks : [];
     return [
       ...T.roomBackdrop(W, H, g, this.currentProject, s, weather),
       div().id("wall-fixtures").absolute().left(g.wallLeft + boardWidth + 12).top(40).w(fixtures.reduce((sum, [w]) => sum + w, 0) + 12 * (fixtures.length - 1)).h(stripHeight).flex().gap(12).children(g.wallOrder.map((index, position) => {
@@ -699,7 +736,7 @@ export default class Office extends View {
                   .tooltip(`${card.name}\n${card.path}${card.source ? "\n" + card.source : ""}`).accessibility_label(`打开文件：${card.name}`)
                   .hover(s => s.bg("#35534b"))
                   .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
-                  .on_click((_event, cx) => { cx.stop_propagation(); this.openWallFile(card.path, cx); })
+                  .on_click((_event, cx) => { cx.stop_propagation(); this.openWallFile(card, cx); })
                   .child(div().flex_1().min_w(0).truncate().child(`↗ ${card.name}`)))))
               .child(Scrollbar.vertical("office-wall-files").mode("always").absolute().inset_0())))
           .children(serviceTiles.map((card, index) => {
@@ -718,8 +755,8 @@ export default class Office extends View {
                 .children(links.map(url => div().text_size(9).text_color("#426c79").truncate().child(url))));
           })))
         .when(Boolean(roomKey && !this.currentProject?.machine), el => el.cursor_pointer().on_click(() => {
-          const services = [...Object.values(this.wallCards[roomKey] ?? {}).map(({ signature, complete, ...card }) => card), ...(this.wallExtras[roomKey] ?? [])];
-          openOverlay({ mod: "office-wall", kind: "dialog", width: 760, height: 650, props: { roomKey, roomName: this.currentProject.name, services, serviceFile: this.wallFile } });
+          const services = wallCards.map(({ signature, complete, ...card }) => card);
+          openOverlay({ mod: "office-wall", kind: "dialog", width: 760, height: 650, props: { roomKey, roomName: this.currentProject.name, space: this.currentProject.id, services, serviceFile: this.wallFile } });
         })),
       D.clock(18, 10, clock(this.now)),
       D.door(g.doorX, g.wallBottom, g.P, now < this.doorUntil),

@@ -38,7 +38,10 @@ try {
   const bin = path.join(home, 'bin');
   fs.mkdirSync(bin);
   const fixture = path.join(home, 'terminals.json');
-  const identities = { child: { state: 'live', parent: 'parent', created_ms: 101 }, parent: { state: 'live', parent: null, created_ms: 99 } };
+  const identities = {
+    child: { address: 'child', state: 'live', parent: 'parent', created_ms: 101, pid: 1001, status: 'working', foreground: { name: 'omp', pid: 2001 } },
+    parent: { address: 'parent', state: 'live', parent: null, created_ms: 99, pid: 1000, status: 'blocked', foreground: { name: 'omp', pid: 2000 } },
+  };
   fs.writeFileSync(fixture, JSON.stringify(identities));
   fs.writeFileSync(path.join(bin, 'hc'), `#!${process.execPath}\nconst fs = require('node:fs'); const rows = JSON.parse(fs.readFileSync(process.env.HC_FIXTURE, 'utf8')); const row = process.argv[2] === 'get' && rows[process.argv[3]]; if (!row) process.exit(1); process.stdout.write(JSON.stringify(row));\n`, { mode: 0o700 });
   env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
@@ -56,5 +59,18 @@ try {
   identities.child.created_ms = undefined;
   fs.writeFileSync(fixture, JSON.stringify(identities));
   assert.notEqual(run('pin', '--title', '未知身份', '--file', target).status, 0);
+  env.HC_TERMINAL_ID = 'parent';
+  for (const status of ['idle', 'done', 'blocked', 'working']) {
+    identities.parent.status = status;
+    fs.writeFileSync(fixture, JSON.stringify(identities));
+    const published = run('pin', '--title', '真实作者报告', '--file', target);
+    assert.equal(published.status, 0, published.stderr);
+    const record = JSON.parse(published.stdout);
+    assert.deepEqual(record.author, { terminal: 'parent', createdMs: 99 });
+    assert.deepEqual(record.workstation, { terminal: 'parent', createdMs: 99, space: 'space-a' });
+  }
+  identities.parent.state = 'finished';
+  fs.writeFileSync(fixture, JSON.stringify(identities));
+  assert.notEqual(run('pin', '--title', '已退出作者', '--file', target).status, 0);
   console.log('Agent publication, room isolation and source preservation checks passed.');
 } finally { fs.rmSync(home, { recursive: true, force: true }); }

@@ -7,6 +7,14 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { panes, terminals, spaces, props, run, openOverlay, closeOverlay, theme, home, shared, setShared, notify } from "herdr";
+// Herdr keeps each mod's imports inside its own directory.
+function runningCommand(terminal) {
+  const foreground = terminal?.foreground;
+  const argv = (foreground?.argv ?? []).filter(Boolean);
+  if (/^(?:zsh|bash|sh|dash|ksh|fish|nu|pwsh|powershell|cmd)(?:\.exe)?$/i.test(foreground?.name ?? "")
+    && argv.slice(1).every(arg => /^-(?:[il]+|-login|-interactive)$/.test(arg))) return "";
+  return argv.join(" ") || foreground?.name || "";
+}
 
 function icon(p, size, color) {
   if (p?.key === "omp") return svg("mods/magpie-live/omp.svg").size(size).flex_none().text_color(color);
@@ -104,17 +112,16 @@ export default class Pane extends View {
     if (!p || p.mod === "space-home") return div();
     const title = (p.title || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
     const agentName = p.program?.agent && p.program.name;
-    const name = title || agentName || p.program?.name || "shell";
     const st = p.status;
     const signalLabel = st === "working" ? "运行中" : st === "blocked" ? "待交互" : st === "done" ? "Done" : st === "idle" ? "idle" : null;
-    const statusColor = st === "working" ? t.working : st === "done" ? t.done : st === "blocked" ? t.blocked : t.dim;
-    const pic = signalLabel ? null : icon(p.program, 14, t.dim);
+    const pic = icon(p.program, 14, t.dim);
     const quiet = st === "idle" && !p.focused;
     const all = terminals();
     const terminal = all.find(item => item.address === p.terminal);
     const parent = terminal?.parent && all.find(item => item.address === terminal.parent);
     const command = terminal?.foreground?.argv?.[0]?.split(/[\\/]/).pop();
     const isAgent = p.program?.agent || p.status || ["claude", "codex", "pi", "omp"].includes(command);
+    const name = (!isAgent && runningCommand(terminal)) || title || agentName || p.program?.name || "shell";
     const pane = p.pane;
     return h_flex()
       .id(`pane-head-${pane}`)
@@ -136,11 +143,7 @@ export default class Pane extends View {
         .child(div().id(`pane-sweep-${pane}`).absolute().left(-this.width * 0.55).top(0).w(this.width * 0.55).h_full()
           .loop("left", { from: -this.width * 0.55, to: this.width, period: 8000, easing: "linear" })
           .child(svg("mods/agent-columns-spaces/working-sweep.svg").size_full().text_color(t.working).opacity(0.75)))))
-      .when(Boolean(signalLabel), el => el.child(div().id(`pane-signal-${pane}`).size(14).flex_none().flex().items_center().justify_center().text_color(statusColor).text_size(12).font_semibold().tooltip(signalLabel).accessibility_label(signalLabel)
-        .when(st === "working", signal => signal.child(div().id(`pane-working-dot-${pane}`).size(10).rounded_full().bg(t.working)))
-        .when(st === "blocked" || st === "done", signal => signal.child(st === "blocked" ? "!" : "✓"))
-        .when(st === "idle", signal => signal.child(div().size(6).rounded_full().border(1).border_color(t.dim)))))
-      .when(Boolean(pic), el => el.child(pic.when(quiet, icon => icon.opacity(0.55))))
+      .when(Boolean(pic), el => el.child(pic.id(`pane-program-${pane}`).when(Boolean(signalLabel), icon => icon.tooltip(signalLabel).accessibility_label(signalLabel)).when(quiet, icon => icon.opacity(0.55))))
       .when(Boolean(terminal && isAgent), el => el.child(div().size(20).flex_none().flex().items_center().justify_center()
         .tooltip(terminal.parent ? `子 Agent · 父级：${parent?.title || terminal.parent} (${terminal.parent})` : `主 Agent · ${terminal.address}`)
         .child(svg(`mods/agent-columns-spaces/agent-chat-${terminal.parent ? "worker" : "lead"}.svg`).size(14).text_color(quiet ? t.dim : terminal.parent ? t.muted : t.accent))))

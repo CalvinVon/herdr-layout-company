@@ -17,13 +17,14 @@ function element() {
   } });
   return view;
 }
-const pane = { pane: 'p1', terminal: 't1', title: 'Review pending', program: { agent: true, name: 'Agent' } };
+const pane = { pane: 'p1', terminal: 't1', title: 'Review pending', program: { agent: true, name: 'Agent', icon: 'icons/agent.svg', tint: true } };
+const terminal = { address: 't1', state: 'live' };
 let colors, windowActive = true;
 let modProps = { pane: 'p1' };
 const commands = [];
 const api = {
   View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element,
-  panes: () => [pane], terminals: () => [{ address: 't1', state: 'live' }], spaces: () => [],
+  panes: () => [pane], terminals: () => [terminal], spaces: () => [],
   props: () => modProps, theme: () => colors, home: () => '/home', shared: () => null,
   globalThis: { window: { is_window_active: () => windowActive } },
   run(command, args) { commands.push({ command, args }); }, openOverlay() {}, closeOverlay() {}, setShared() {}, notify() {},
@@ -43,7 +44,7 @@ for (const light of [false, true]) {
   root.attrs.on_size_change[0]({ width: 420, height: 34 }, cx);
   for (const focused of [false, true]) {
     pane.focused = focused;
-    for (const [status, label, color] of [['working', '运行中', colors.working], ['blocked', '待交互', colors.blocked], ['done', 'Done', colors.done], ['idle', 'idle', colors.dim], [undefined, null, null]]) {
+    for (const [status, label] of [['working', '运行中'], ['blocked', '待交互'], ['done', 'Done'], ['idle', 'idle'], [undefined, null]]) {
       pane.status = status;
       root = view.render(cx);
       assert.equal(root.attrs.border_l, undefined);
@@ -51,25 +52,19 @@ for (const light of [false, true]) {
       assert.equal(root.attrs.border_color[0], focused ? colors.border : colors.chrome);
       if (status === 'idle') assert.equal(root.attrs.bg, undefined, 'idle headers stay transparent even when focused');
       else assert.equal(root.attrs.bg[0], status === 'blocked' ? `${colors.blocked}12` : status === 'working' ? `${colors.working}0d` : focused ? light ? colors.surface : colors.background : colors.chrome);
-      const signal = byId(root, 'pane-signal-p1');
+      const program = byId(root, 'pane-program-p1');
+      assert.ok(program, 'every activity state retains the agent program icon');
       if (label) {
-        assert.equal(signal.attrs.accessibility_label[0], label, 'compact signals remain understandable through accessibility and tooltips');
-        assert.equal(signal.attrs.tooltip[0], label);
-        assert.equal(signal.attrs.text_color[0], color);
-      } else assert.equal(signal, undefined, 'ordinary shells keep their program icon');
-      if (status === 'blocked') assert.ok(text(signal).includes('!'));
-      if (status === 'done') assert.ok(text(signal).includes('✓'));
+        assert.equal(program.attrs.accessibility_label[0], label);
+        assert.equal(program.attrs.tooltip[0], label);
+      }
+      assert.equal(byId(root, 'pane-signal-p1'), undefined, 'status glyphs do not replace the program icon');
       const animations = nodes(root).filter(node => node.attrs.loop || node.attrs.spin || node.attrs.frames);
       assert.equal(animations.length, status === 'working' || status === 'blocked' ? 1 : 0, 'working and blocked panes each use one native effect; idle/done never loop');
       if (status === 'working') {
         assert.equal(animations[0], byId(root, 'pane-sweep-p1'));
         assert.equal(animations[0].attrs.loop[0], 'left');
         assert.equal(animations[0].attrs.loop[1].period, 8000);
-        const dot = byId(root, 'pane-working-dot-p1');
-        assert.equal(dot.attrs.size[0], 10, 'the solid working signal is larger than the idle outline');
-        assert.equal(dot.attrs.bg[0], colors.working);
-      } else {
-        assert.equal(byId(root, 'pane-working-dot-p1'), undefined, 'leaving working removes its solid signal');
       }
       if (status === 'blocked') {
         const attention = byId(root, 'pane-attention-p1');
@@ -135,4 +130,13 @@ for (const light of [false, true]) {
   view.render(cx).attrs.on_hover[0](false, cx);
   assert.equal(byId(view.render(cx), 'ph-z-p1'), undefined, 'leaving the title bar hides its actions');
 }
+terminal.foreground = { name: 'node', argv: ['npm run dev --platform=h5', '', ''] };
+pane.status = 'working';
+assert.ok(text(new Pane().render({})).includes('Review pending'), 'Agent task titles are not replaced by their process command');
+pane.status = null;
+pane.program = { name: 'Terminal' };
+pane.title = 't1';
+assert.ok(text(new Pane().render({})).includes('npm run dev --platform=h5'), 'ordinary pane headers show the current foreground command');
+terminal.foreground = { name: 'zsh', argv: ['-zsh'] };
+assert.ok(!text(new Pane().render({})).includes('npm run dev'), 'headers stop showing a completed command');
 console.log('A+D pane checks passed: compact signals, light/dark, neutral borders, one native sweep, idle/done recovery, resize, background pause and no stable polling redraws.');

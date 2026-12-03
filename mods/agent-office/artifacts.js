@@ -1,6 +1,5 @@
 function terminalProcessKey(terminal) {
-  if (!terminal.pid && !terminal.foreground?.pid) return null;
-  return JSON.stringify([terminal.pid ?? null, terminal.foreground?.pid ?? null]);
+  return terminal.pid ? String(terminal.pid) : null;
 }
 
 export function artifactOwner(card, project, records, verified) {
@@ -29,7 +28,7 @@ export async function verifyArtifactOwners(cards, records, inspect) {
     if (!processKey) return;
     try {
       const info = await inspect(address);
-      if (info?.state === "live" && Number.isSafeInteger(info.created_ms) && (!info.address || info.address === address)) verified.set(address, { createdMs: info.created_ms, processKey });
+      if (info?.state === "live" && terminalProcessKey(info) === processKey && Number.isSafeInteger(info.created_ms) && (!info.address || info.address === address)) verified.set(address, { createdMs: info.created_ms, processKey });
     } catch {}
   }));
   return verified;

@@ -1,0 +1,593 @@
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -10,6 +10,7 @@
+ mod pane_drag;
+ mod pane_size;
+ mod titlebar;
++mod team_close;
+ 
+ use crate::layout::{Axis, Background as Paint, Content, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
+ use crate::model::{self, Tab, Model};
+@@ -2952,15 +2953,12 @@
+             }
+             "tab.close" => {
+                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to close") };
+-                let Some(p) = self.model.space_of(&id) else { return self.fail(format!("no tab {id:?}")) };
+-                // The last tab takes its space with it: ask like closing the space.
+-                if p.tabs.len() == 1 {
+-                    let mut args = json!({ "id": p.id });
+-                    args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
+-                    return self.dispatch("space.close", &args, person, window, cx);
+-                }
+-                let (addrs, _) = self.model.remove_tab(&id);
+-                self.kill(&addrs, cx);
++                let Some(tab) = self.model.tab(&id) else { return self.fail(format!("no tab {id:?}")) };
++                let addresses = model::addresses(&tab.root);
++                let command_tab = (tab.root.panes().len() > 1).then_some(id.as_str());
++                let mod_panes = tab.root.panes().into_iter().filter(|p| p.terminal().is_none()).map(|p| p.id.clone()).collect();
++                if self.confirm_team_close(&addresses, a, person, command_tab, window, cx) { return; }
++                self.close_terminals(addresses, a.get("keep_children").and_then(Value::as_bool).unwrap_or(false), a.get("confirmed").and_then(Value::as_bool).unwrap_or(false), mod_panes, window, cx);
+             }
+             "tab.rename" => {
+                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to rename") };
+@@ -3024,13 +3022,13 @@
+                 if c.root.find(&pane).is_some_and(|n| !n.closable()) {
+                     return;
+                 }
+-                if c.root.panes().len() == 1 {
+-                    let id = c.id.clone();
+-                    return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
+-                }
+-                let addr = self.model.address_of(&pane);
+-                self.model.remove_pane(&pane);
+-                self.kill(&addr.into_iter().collect::<Vec<_>>(), cx);
++                if let Some(address) = self.model.address_of(&pane) {
++                    let addresses = vec![address];
++                    if self.confirm_team_close(&addresses, a, person, None, window, cx) { return; }
++                    self.close_terminals(addresses, a.get("keep_children").and_then(Value::as_bool).unwrap_or(false), a.get("confirmed").and_then(Value::as_bool).unwrap_or(false), vec![], window, cx);
++                } else {
++                    self.model.remove_pane(&pane);
++                }
+             }
+             "pane.zoom" => {
+                 let pane = Self::owned(a, "pane").or_else(|| self.model.focused_pane());
+@@ -3144,7 +3142,9 @@
+                 if !self.live.contains_key(t) {
+                     return self.fail(format!("no running terminal {t:?}"));
+                 }
+-                self.kill(&[t.to_owned()], cx);
++                let addresses = vec![t.to_owned()];
++                if self.confirm_team_close(&addresses, a, person, None, window, cx) { return; }
++                self.close_terminals(addresses, a.get("keep_children").and_then(Value::as_bool).unwrap_or(false), a.get("confirmed").and_then(Value::as_bool).unwrap_or(false), vec![], window, cx);
+             }
+             "terminal.peek" => {
+                 let t = Self::arg(a, "terminal").unwrap_or_default();
+@@ -5473,6 +5473,7 @@
+     include!("window/pane_size_tests.rs");
+     include!("window/movable_tests.rs");
+     include!("window/agent_creation_tests.rs");
++    include!("window/team_close_tests.rs");
+ 
+     #[test]
+     fn terminal_menu_preserves_clicked_target_and_uses_mod_dimensions() {
+--- /dev/null
++++ b/src/window/team_close.rs
+@@ -0,0 +1,181 @@
++use super::*;
++
++pub(super) fn descendants(live: &HashMap<String, Value>, roots: &[String]) -> Vec<String> {
++    let mut tree = roots.to_vec();
++    let mut i = 0;
++    while i < tree.len() {
++        for (address, record) in live {
++            if record["parent"].as_str() == Some(tree[i].as_str()) && !tree.contains(address) {
++                tree.push(address.clone());
++            }
++        }
++        i += 1;
++    }
++    tree.into_iter().filter(|a| !roots.contains(a)).collect()
++}
++
++pub(super) fn kill_targets(live: &HashMap<String, Value>, roots: &[String], keep_children: bool, whole_team: bool) -> Vec<String> {
++    let mut targets: Vec<String> = if (keep_children || whole_team) && roots.len() > 1 {
++        let nested: HashSet<String> = roots.iter().flat_map(|root| descendants(live, std::slice::from_ref(root))).collect();
++        roots.iter().filter(|root| !nested.contains(*root)).cloned().collect()
++    } else { roots.to_vec() };
++    if !keep_children && !whole_team {
++        let mut i = 0;
++        while i < targets.len() {
++            for (address, record) in live {
++                let kept = record.pointer("/labels/herdr.space").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
++                if record["parent"].as_str() == Some(targets[i].as_str()) && !kept && !targets.contains(address) {
++                    targets.push(address.clone());
++                }
++            }
++            i += 1;
++        }
++        targets.sort_by_key(|address| {
++            let mut current = address.as_str();
++            let mut depth = 0;
++            while let Some(parent) = live.get(current).and_then(|r| r["parent"].as_str()) {
++                depth += 1;
++                if depth > live.len() { break; }
++                current = parent;
++            }
++            std::cmp::Reverse(depth)
++        });
++    }
++    targets
++}
++
++pub(super) fn supports_kill_parameter(schema: &Value, parameter: &str) -> bool {
++    schema["methods"].as_array().into_iter().flatten().any(|method| method["name"] == "terminal.kill"
++        && method["params"].as_array().into_iter().flatten().any(|param| param["name"] == parameter))
++}
++
++impl AppWindow {
++    /// All pane/tab/terminal close entrypoints ask before changing the model.
++    pub(super) fn confirm_team_close(&mut self, addresses: &[String], args: &Value, person: bool,
++        tab: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool
++    {
++        if args.get("confirmed").and_then(Value::as_bool) == Some(true) { return false; }
++        let Some((leader, children)) = addresses.iter().find_map(|address| {
++            if self.live.get(address).and_then(|r| r["parent"].as_str()).is_some_and(|parent| self.live.contains_key(parent)) {
++                return None;
++            }
++            let children = descendants(&self.live, std::slice::from_ref(address));
++            (!children.is_empty()).then_some((address, children))
++        }) else { return false; };
++        if !person {
++            self.fail("Closing a team leader requires confirmation: pass confirmed: true and keep_children: true to end only the leader, or keep_children: false to end the whole team.");
++            return true;
++        }
++        let title = self.live.get(leader).and_then(|r| r["title"].as_str().filter(|s| !s.is_empty())
++            .or_else(|| r["name"].as_str().filter(|s| !s.is_empty()))).unwrap_or(leader);
++        let members = if tab.is_some() {
++            addresses.iter().flat_map(|a| descendants(&self.live, std::slice::from_ref(a))).collect::<HashSet<_>>().len()
++        } else { children.len() };
++        let mut props = json!({"terminal":leader,"title":title,"members":members});
++        if let Some(tab) = tab {
++            props["command"] = json!({"name":"tab.close","args":{"id":tab}});
++            props["tab"] = json!(true);
++        }
++        self.open_overlay(mods::new_overlay_id(), json!({"mod":"team-close","kind":"dialog",
++            "width":480,"height":300,"props":props}), window, cx);
++        self.answer(Ok(json!({"confirmation_required":true})));
++        true
++    }
++
++    pub(super) fn close_terminals(&mut self, addresses: Vec<String>, keep_children: bool, whole_team: bool,
++        mod_panes: Vec<String>, window: &mut Window, cx: &mut Context<Self>)
++    {
++        let all_children = whole_team && !keep_children;
++        let targets = kill_targets(&self.live, &addresses, keep_children, whole_team);
++        let families: Vec<Vec<String>> = targets.into_iter().map(|address| {
++            let mut family = vec![address];
++            if all_children { family.extend(descendants(&self.live, &family)); }
++            family
++        }).collect();
++        if families.iter().flatten().any(|a| self.closing_terminals.contains_key(a)) {
++            self.fail("A terminal close is already in progress.");
++            return;
++        }
++        if families.is_empty() {
++            for pane in mod_panes { self.model.remove_pane(&pane); }
++            return;
++        }
++        self.closing_terminals.extend(families.iter().flatten().cloned().map(|a| (a, false)));
++        let core = self.core.clone();
++        let generation = self.core_generation;
++        cx.spawn_in(window, async move |this, cx| {
++            // Old cores ignore unknown parameters: discover before sending any kill.
++            let parameter = if keep_children { Some("keep_children") } else if all_children { Some("all_children") } else { None };
++            if let Some(parameter) = parameter {
++                let check_core = core.clone();
++                let ready = cx.background_executor().spawn(async move {
++                    let schema = check_core.call("rpc.discover", json!({}))?;
++                    anyhow::ensure!(supports_kill_parameter(&schema, parameter),
++                        "This core does not support terminal.kill {parameter}. Update herdr-core before closing this team.");
++                    anyhow::Ok(())
++                }).await;
++                if let Err(error) = ready {
++                    let _ = this.update_in(cx, |this, window, cx| {
++                        if generation != this.core_generation { return; }
++                        for address in families.iter().flatten() { this.closing_terminals.remove(address); }
++                        this.command_error("terminal.kill", &format!("{error:#}"), window, cx);
++                    });
++                    return;
++                }
++            }
++            let mut succeeded = true;
++            for family in &families {
++                let address = &family[0];
++                let kill_core = core.clone();
++                let addr = address.clone();
++                let result = cx.background_executor().spawn(async move {
++                    let mut params = json!({"terminal":addr});
++                    if keep_children { params["keep_children"] = json!(true); }
++                    if all_children { params["all_children"] = json!(true); }
++                    // Every remote Core hop checks the requested kill capability.
++                    kill_core.call("terminal.kill", params)
++                }).await;
++                let finished = this.update_in(cx, |this, window, cx| {
++                    if generation != this.core_generation { return false; }
++                    let finished = this.apply_terminal_close(address, result, window, cx);
++                    if finished {
++                        this.closing_terminals.extend(family.iter().cloned().map(|a| (a, true)));
++                    }
++                    finished
++                }).unwrap_or(false);
++                if !finished { succeeded = false; break; }
++            }
++            let _ = this.update_in(cx, |this, window, cx| {
++                if generation != this.core_generation { return; }
++                for address in families.iter().flatten() {
++                    if this.closing_terminals.get(address) == Some(&false) { this.closing_terminals.remove(address); }
++                }
++                if succeeded {
++                    for pane in mod_panes { this.model.remove_pane(&pane); }
++                    this.sync(window, cx);
++                    this.flush_documents(false, window, cx);
++                }
++            });
++        }).detach();
++    }
++
++    pub(super) fn apply_terminal_close(&mut self, address: &str, result: anyhow::Result<Value>, window: &mut Window, cx: &mut Context<Self>) -> bool {
++        let error = match result {
++            // The captured exact address may have disappeared after its --rm process exited.
++            Err(error) if crate::hc::error_kind(&error) == Some("not_found") => None,
++            Ok(record) if record["state"] == "finished" => None,
++            Ok(_) => Some("Terminal exit has not been observed; it may still be running. Its pane was kept.".to_owned()),
++            Err(error) => Some(format!("{error:#}")),
++        };
++        if let Some(error) = error {
++            self.closing_terminals.remove(address);
++            self.command_error("terminal.kill", &format!("{address}: {error}"), window, cx);
++            return false;
++        }
++        self.closing_terminals.insert(address.to_owned(), true);
++        if let Some(pane) = self.model.pane_of(address) { self.model.remove_pane(&pane); }
++        self.sync(window, cx);
++        self.flush_documents(false, window, cx);
++        true
++    }
++}
+--- /dev/null
++++ b/src/window/team_close_tests.rs
+@@ -0,0 +1,142 @@
++#[test]
++fn team_close_keeps_descendants_and_includes_kept_remote_members() {
++    use super::team_close::{descendants, kill_targets, supports_kill_parameter};
++    use serde_json::json;
++    let live = [
++        ("remote/t1", json!({})),
++        ("remote/t2", json!({"parent":"remote/t1", "keep":true,"labels":{"herdr.space":"elsewhere"}})),
++        ("remote/t3", json!({"parent":"remote/t2", "outlive":true})),
++        ("remote/t4", json!({})),
++        ("t2", json!({"parent":"t1"})),
++    ].into_iter().map(|(a, r)| (a.to_owned(), r)).collect();
++    let roots = vec!["remote/t1".into(), "remote/t2".into(), "remote/t4".into()];
++    let children = descendants(&live, &["remote/t1".into()]);
++    assert!(children.contains(&"remote/t2".to_owned()));
++    assert!(children.contains(&"remote/t3".to_owned()));
++    assert!(!children.contains(&"t2".to_owned()));
++    assert_eq!(kill_targets(&live, &roots, true, true), vec!["remote/t1", "remote/t4"]);
++    let whole = kill_targets(&live, &roots, false, true);
++    assert_eq!(kill_targets(&live, &["remote/t1".into()], false, true), vec!["remote/t1"]);
++    assert_eq!(whole, vec!["remote/t1", "remote/t4"], "Core closes each complete subtree atomically");
++    assert!(descendants(&live, &["remote/t3".into()]).is_empty());
++    assert_eq!(kill_targets(&live, &["remote/t1".into()], false, false), vec!["remote/t1"]);
++    assert_eq!(kill_targets(&live, &["remote/t2".into()], false, false), vec!["remote/t3", "remote/t2"]);
++    let old = json!({"methods":[{"name":"terminal.kill","params":[{"name":"terminal"}]}]});
++    let current = json!({"methods":[{"name":"terminal.kill","params":[{"name":"keep_children"},{"name":"all_children"}]}]});
++    for parameter in ["keep_children", "all_children"] {
++        assert!(!supports_kill_parameter(&old, parameter));
++        assert!(supports_kill_parameter(&current, parameter));
++    }
++}
++
++#[test]
++fn team_close_protects_leaders_and_preserves_panes_on_failure() {
++    in_own_process("team_close_protection");
++}
++
++#[gpui::test]
++fn team_close_protection(cx: &mut gpui::TestAppContext) {
++    use crate::model::Tab;
++    use serde_json::json;
++    if !running_alone("team_close_protection") { return; }
++    let (view, cx) = open_window(cx, "team-close", r#"
++import { View, div } from "gpui-kit";
++export default class extends View { render() { return div(); } }
++"#, json!({"id":"main","type":"block","content":{"tab":"active"}}));
++    cx.update(|window, cx| view.update(cx, |this, cx| {
++        // The isolated app can open startup notes; they are outside this close test.
++        let startup = this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>();
++        for id in startup { this.close_overlay(&id, window, cx); }
++        this.documents.entry(String::new()).or_default().available = true;
++        this.documents.entry("remote".into()).or_default().available = true;
++        this.model.add_space("s", "", "", Tab::new("leader-tab", "Leader", "leader-pane", "remote/t1"));
++        this.model.space_mut("s").unwrap().machine = Some("remote".into());
++        this.model.add_tab("s", Tab::new("member-tab", "Member", "member-pane", "remote/t2"));
++        this.model.select_tab("member-tab");
++        this.live.insert("remote/t1".into(), json!({"title":"Team lead"}));
++        this.live.insert("remote/t2".into(), json!({"parent":"remote/t1"}));
++        this.live.insert("remote/t3".into(), json!({"parent":"remote/t2"}));
++        this.sync(window, cx);
++        for (name, args) in [
++            ("terminal.kill", json!({"terminal":"remote/t1"})),
++            ("pane.close", json!({"pane":"leader-pane"})),
++            ("tab.close", json!({"id":"leader-tab"})),
++        ] {
++            let result = this.run_as(name, args.clone(), false, None, window, cx);
++            assert!(result["error"].as_str().unwrap().contains("confirmed: true"));
++            assert!(this.overlays.is_empty());
++            let result = this.run_as(name, args, true, None, window, cx);
++            assert_eq!(result["confirmation_required"], true);
++            assert_eq!(this.overlays.len(), 1);
++            assert_eq!(this.model.active_tab().unwrap().id, "member-tab");
++            let id = this.overlays[0].id.clone();
++            this.close_overlay(&id, window, cx);
++        }
++        // A member with a live parent closes directly, even when it has its own children.
++        assert!(!this.confirm_team_close(&["remote/t2".into()], &json!({}), false, None, window, cx));
++        assert!(this.overlays.is_empty());
++        this.model.split("leader-pane", crate::layout::Axis::Row, "independent-pane", "remote/t4", false);
++        this.model.split("leader-pane", crate::layout::Axis::Column, "kept-pane", "remote/t3", false);
++        this.live.insert("remote/t4".into(), json!({}));
++        let result = this.run_as("tab.close", json!({"id":"leader-tab"}), true, None, window, cx);
++        assert_eq!(result["confirmation_required"], true);
++        let overlay = &this.overlays[0];
++        assert_eq!(overlay.size.width, 480.0);
++        assert_eq!(overlay.size.height, 300.0);
++        let props = &this.copies[&overlay.slot].inst.props;
++        assert_eq!(props["terminal"], "remote/t1");
++        assert_eq!(props["title"], "Team lead");
++        assert_eq!(props["command"], json!({"name":"tab.close","args":{"id":"leader-tab"}}));
++        let id = overlay.id.clone();
++        this.close_overlay(&id, window, cx);
++        this.model.remove_pane("independent-pane");
++        this.model.remove_pane("kept-pane");
++        // The final pane/tab still uses the team dialog, before the space path.
++        this.model.remove_tab("member-tab");
++        let result = this.run_as("pane.close", json!({"pane":"leader-pane"}), true, None, window, cx);
++        assert_eq!(result["confirmation_required"], true);
++        let id = this.overlays[0].id.clone();
++        this.close_overlay(&id, window, cx);
++        this.run_as("terminal.kill", json!({"terminal":"remote/t1","confirmed":true,"keep_children":true}), false, None, window, cx);
++        assert_eq!(this.model.pane_of("remote/t1").as_deref(), Some("leader-pane"));
++    }));
++    cx.run_until_parked();
++    cx.update(|window, cx| view.update(cx, |this, cx| {
++        // Offline discovery failed: parent and every model pane survive.
++        assert_eq!(this.model.pane_of("remote/t1").as_deref(), Some("leader-pane"));
++        assert!(this.closing_terminals.is_empty());
++        assert!(this.overlays.iter().any(|o| o.kind == super::OverlayKind::Toast));
++        let overlays = this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>();
++        for id in overlays { this.close_overlay(&id, window, cx); }
++        // An ordinary member with no descendants goes directly to kill, with no dialog.
++        this.model.add_tab("s", Tab::new("leaf-tab", "", "leaf-pane", "remote/t3"));
++        let result = this.run_as("tab.close", json!({"id":"leaf-tab"}), true, None, window, cx);
++        assert_ne!(result["confirmation_required"], true);
++        assert!(this.overlays.is_empty());
++        assert_eq!(this.model.pane_of("remote/t3").as_deref(), Some("leaf-pane"));
++    }));
++    cx.run_until_parked();
++    cx.update(|window, cx| view.update(cx, |this, cx| {
++        assert_eq!(this.model.pane_of("remote/t3").as_deref(), Some("leaf-pane"));
++        assert!(this.closing_terminals.is_empty());
++        this.model.add_tab("s", Tab::new("user-tab", "", "user-pane", "remote/t4"));
++        this.model.select_tab("user-tab");
++        // An acknowledged kill with a live (or incomplete) reply must stop the batch.
++        for record in [json!({"state":"live"}), json!({})] {
++            this.closing_terminals.insert("remote/t1".into(), false);
++            assert!(!this.apply_terminal_close("remote/t1", Ok(record), window, cx));
++            assert_eq!(this.model.pane_of("remote/t1").as_deref(), Some("leader-pane"));
++            assert!(!this.closing_terminals.contains_key("remote/t1"));
++        }
++        let rpc_error = |kind: &str| anyhow::Error::new(crate::hc::RpcError(json!({"message":kind,"data":{"kind":kind}})));
++        assert!(!this.apply_terminal_close("remote/t3", Err(rpc_error("unavailable")), window, cx));
++        assert_eq!(this.model.pane_of("remote/t3").as_deref(), Some("leaf-pane"));
++        // A --rm child already absent is complete, so the parent's close can proceed.
++        assert!(this.apply_terminal_close("remote/t3", Err(rpc_error("not_found")), window, cx));
++        assert!(this.model.pane_of("remote/t3").is_none());
++        assert_eq!(this.model.pane_of("remote/t1").as_deref(), Some("leader-pane"));
++        assert!(this.apply_terminal_close("remote/t1", Ok(json!({"state":"finished"})), window, cx));
++        assert!(this.model.pane_of("remote/t1").is_none());
++        assert_eq!(this.model.active_tab().unwrap().id, "user-tab");
++    }));
++}
+--- a/src/hc.rs
++++ b/src/hc.rs
+@@ -540,6 +540,21 @@
+         assert!(got.terminals && got.docs, "missed: everything again");
+         assert_eq!(addresses(&lines), ["t9"]);
+         assert!(lines.push(format!("{}\n", json!({"method": "event", "params": {"seq": 21, "type": "doc"}})).as_bytes()).docs);
++    }
++
++    #[test]
++    fn team_close_created_replacement_detaches_live_members_without_losing_them() {
++        let mut lines = EventLines::new(&json!({"seq":1,"terminals":[
++            {"address":"remote/t2","state":"live","parent":"remote/t1","die_with_parent":true}
++        ]}));
++        let event = json!({"method":"event","params":{"seq":2,"type":"created","terminal":"remote/t2",
++            "data":{"address":"remote/t2","state":"live","parent":null,"die_with_parent":false}}});
++        assert!(lines.push(format!("{event}\n").as_bytes()).terminals);
++        let live = lines.live();
++        let members = live["terminals"].as_array().unwrap();
++        assert_eq!(members.iter().map(|m| m["address"].as_str().unwrap()).collect::<Vec<_>>(), ["remote/t2"]);
++        assert!(members[0]["parent"].is_null());
++        assert_eq!(members[0]["die_with_parent"], false);
+     }
+ 
+     #[test]
+--- a/src/commands.rs
++++ b/src/commands.rs
+@@ -36,17 +36,17 @@
+     cmd("space.move", &[req("id"), req("index")], "Move a space to a position (1 = first)."),
+     cmd("tab.new", &[opt("name"), opt("space"), opt("folder"), opt("argv"), opt("task"), opt("mod"), opt("props"), opt("focus")],
+         "Make a tab with a terminal or mod/props. space defaults to the caller's space for scripts, the selected space for keys/clicks. folder follows the initiating terminal. focus defaults to true for keys/clicks, false for scripts. With no space open, a person's new tab starts a space."),
+-    cmd("tab.close", &[opt("id"), opt("confirmed")], "Close a tab and end its terminals."),
++    cmd("tab.close", &[opt("id"), opt("confirmed"), opt("keep_children")], "Close the targeted tab's terminals. Team roots with live descendants require confirmation. keep_children preserves their subtrees, including members in this tab; confirmed whole-team closure ends all descendants, including kept members elsewhere. Ordinary members close directly. Remove panes only after the terminal is confirmed finished or absent."),
+     cmd("tab.rename", &[opt("id"), opt("name")], "Rename a tab (asks the person when no name; an empty name: called by its number again)."),
+     cmd("tab.move", &[req("id"), req("index")], "Move a tab to a position in its space (1 = first)."),
+     cmd("pane.split", &[req("direction"), opt("pane"), opt("argv"), opt("mod"), opt("props"), opt("focus")], "Split a pane right/down with a terminal or mod/props. pane defaults to the caller's pane for scripts, the focused pane for keys/clicks. focus defaults to true for keys/clicks, false for scripts."),
+-    cmd("pane.close", &[opt("pane")], "Close a pane and end its terminal."),
++    cmd("pane.close", &[opt("pane"), opt("confirmed"), opt("keep_children")], "Close a pane after ending its terminal. Team roots with live descendants require confirmation; keep_children ends only the leader and preserves its subtree. Ordinary members close directly."),
+     cmd("terminal.open", &[opt("argv"), opt("folder"), opt("place"), opt("name"), opt("pane"), opt("focus")], "Start a terminal as a new tab (place tab, default) in pane's space, or right/down of pane. pane defaults to the caller's pane for scripts, the focused pane for keys/clicks. focus defaults to true for keys/clicks, false for scripts."),
+     cmd("terminal.keep", &[req("terminal"), opt("place"), opt("pane"), opt("focus")], "Give a running terminal a new tab in pane's space, or a split right/down of pane. An existing pane is returned unchanged unless focus is true. pane defaults to the caller's pane for scripts, the focused pane for keys/clicks. focus defaults to true for keys/clicks, false for scripts; background completion preserves the latest user selection."),
+     cmd("terminal.park", &[req("terminal")], "Take a terminal's pane away and disable core keep; it keeps running (a sub-agent shows under its parent again)."),
+     cmd("terminal.right_click", &[req("to"), opt("terminal")], "Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: \"program\" or \"menu\" (Herdr's, the default). Shift+right-click is always the menu."),
+     cmd("terminal.pin", &[req("terminal"), req("pinned")], "Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pins are kept with the terminal, so every Herdr client shows them, and end with it."),
+-    cmd("terminal.kill", &[req("terminal")], "End a terminal and its sub-agents."),
++    cmd("terminal.kill", &[req("terminal"), opt("confirmed"), opt("keep_children")], "End a terminal. Team roots with live descendants require confirmed true from scripts or the team-close dialog for people. keep_children true preserves all descendants (requires core support); confirmed true with keep_children false ends the whole team, including kept/outlive members. Ordinary members close directly. Kill failures preserve panes and show a toast."),
+     // What you see.
+     cmd("space.select", &[opt("index"), opt("id")], "Show a space (by position or id)."),
+     cmd("space.next", &[], "Show the next space."),
+@@ -136,8 +136,8 @@
+                 if matches!(key.as_str(), "id" | "pane" | "space" | "terminal") && !value.is_string() && !value.is_null() {
+                     return Err(format!("{}: argument {key} must be a string (or null to omit it)", c.name));
+                 }
+-                if key == "focus" && !value.is_boolean() && !value.is_null() {
+-                    return Err(format!("{}: argument focus must be a boolean (or null to omit it)", c.name));
++                if matches!(key.as_str(), "focus" | "confirmed" | "keep_children") && !value.is_boolean() && !value.is_null() {
++                    return Err(format!("{}: argument {key} must be a boolean (or null to omit it)", c.name));
+                 }
+             }
+             Ok(())
+@@ -230,6 +230,21 @@
+             }
+             for value in [Value::Null, json!(false), json!(true)] {
+                 assert!(validate_args(c, &json!({"focus": value})).is_ok());
++            }
++        }
++    }
++
++    #[test]
++    fn team_close_options_reject_malformed_destructive_choices() {
++        for name in ["terminal.kill", "pane.close", "tab.close"] {
++            let c = find(name).unwrap();
++            for key in ["confirmed", "keep_children"] {
++                for value in [json!("true"), json!(1), json!([])] {
++                    assert!(validate_args(c, &json!({key:value})).is_err());
++                }
++                for value in [Value::Null, json!(true), json!(false)] {
++                    assert!(validate_args(c, &json!({key:value})).is_ok());
++                }
+             }
+         }
+     }
+--- a/src/mods/lifecycle_tests.rs
++++ b/src/mods/lifecycle_tests.rs
+@@ -135,7 +135,7 @@
+     let seen = seen.borrow();
+     assert_eq!(seen.len(), 2);
+     assert!(seen[0].contains("space.close: unknown argument(s): space; valid arguments: id, confirmed"), "{}", seen[0]);
+-    assert!(seen[1].contains("terminal.kill: unknown argument(s): id; valid arguments: terminal"), "{}", seen[1]);
++    assert!(seen[1].contains("terminal.kill: unknown argument(s): id; valid arguments: terminal, confirmed, keep_children"), "{}", seen[1]);
+ }
+ 
+ #[gpui::test]
+--- a/src/SKILL.md
++++ b/src/SKILL.md
+@@ -76,6 +76,18 @@
+ `pane`, `space`, `terminal`) must be strings; other non-null types fail before
+ the current-target default can apply. Null keeps its omitted-argument meaning.
+ `focus` must be a boolean (or null to use the default).
++
++`terminal.kill {terminal, confirmed?, keep_children?}`, `pane.close {pane?, confirmed?, keep_children?}`
++and `tab.close {id?, confirmed?, keep_children?}` protect team roots with live descendants.
++A team root has no live parent. People get the `team-close` dialog; CLI calls must
++pass `--confirmed true`. `--keep_children true` ends only the leader and preserves
++its entire subtree. Both team choices require core support; unsupported cores fail
++without removing panes. `--confirmed true --keep_children false` ends the whole team,
++including kept/outlive members in other tabs. Closing a whole tab also closes independent
++terminals; true preserves descendant members even inside that tab, so their tab
++stays open. Ordinary members close directly, even with their own children. Pane
++removal waits until the terminal is confirmed finished or absent; errors or live
++replies preserve the pane and show a toast.
+ Use `commands` to confirm the command's exact shape:
+ 
+ ```sh
+--- a/defaults/AGENTS.md
++++ b/defaults/AGENTS.md
+@@ -553,14 +553,15 @@
+   that exits with a nonzero code within two seconds of launch shows an error
+   toast with its exit code and last output lines. Or `tab.new {name?, space?, mod,
+   props?, focus?}` for a tab whose only pane is a mod (a file, a board; split a shell
+-  in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
+-  closes its space and asks first unless confirmed),
++  in beside it like any tab), `tab.close {id?, confirmed?, keep_children?}` (targets
++  that tab, including independent terminals; keep_children preserves all descendants,
++  even those in the same tab, so their tab stays open),
+   `tab.rename {id?, name}` ("": its number again), `tab.move {id, index}`,
+   `tab.select {index | id}`, `tab.next`, `tab.prev`,
+   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
+   skip settled tabs).
+ - Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?, focus?}` (a new
+-  terminal, or a mod pane), `pane.close {pane?}`,
++  terminal, or a mod pane), `pane.close {pane?, confirmed?, keep_children?}`,
+   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`, `pane.swap {direction}`.
+   `pane.go` prefers the most recently focused pane along the nearest edge in that
+   direction; unvisited panes fall back to overlap, then top/left layout order.
+@@ -574,12 +575,19 @@
+   They never act on the terminal's source pane. An explicit `pane` still targets that
+   model pane; composition edits belong to the mod (edit its layout instead).
+ - Terminals: `terminal.open {argv?, folder?, place?, name?, pane?, focus?}` (`folder` sets the
+-  starting directory for tabs and right/down splits, with or without `argv`), `terminal.kill {terminal}`,
++  starting directory for tabs and right/down splits, with or without `argv`), `terminal.kill {terminal, confirmed?, keep_children?}`,
+   `terminal.keep {terminal, place?, pane?, focus?}` (`pane` selects the split target,
+   or the space for a new tab; an existing pane is returned without focusing when
+   `focus` is false). Keep finishes asynchronously and preserves the latest user
+   selection at completion. A closed/moved split target cancels placement instead
+   of falling back to another pane/tab; a new-tab target must remain in its space.
++  A team leader has no live parent and has live descendants. Closing a leader asks
++  through the `team-close` dialog; scripts must pass `confirmed: true`.
++  `keep_children: true` ends only the leader, preserving its whole subtree (requires
++  core support). `confirmed: true, keep_children: false` ends every descendant,
++  including kept/outlive members in other tabs. Ordinary members close directly, even with
++  their own children, including their last pane/tab. Panes disappear only when
++  the terminal is confirmed finished or absent; errors or live replies keep them and show a toast.
+   `terminal.park {terminal}`,
+   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
+   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
+--- a/defaults/herdr.d.ts
++++ b/defaults/herdr.d.ts
+@@ -45,7 +45,7 @@
+  * Runs a command, the same ones keys.json binds (`herdr-app commands` lists them all with their
+  * arguments). Structural commands fail while their machine's layout is unavailable.
+  * Mod props are stored as given, never machine-qualified. Most commands apply right after
+- * the call returns; terminal.keep/park finish in the background and toast on failure.
++ * the call returns; terminal.keep/park and terminal/pane/tab closure finish in the background and toast on failure.
+  * Creation commands (space.new, tab.new, pane.split, terminal.open/keep) accept focus?: boolean.
+  * It defaults to true for this mod API/keys/clicks and false for CLI requests. false preserves
+  * the selected space/tab/pane and zoom. Async keep preserves the selection at completion.
+@@ -57,11 +57,11 @@
+  *   space.move {id, index}, space.select {index | id}, space.next, space.prev.
+  * Tabs: tab.new {name?, space?, folder?, argv?, task?, focus?} (argv: an agent, task: its first message)
+  *   or {name?, space?, mod, props?, focus?} (a tab whose only pane is a mod),
+- *   tab.close {id?}, tab.rename {id?, name}, tab.move {id, index}, tab.select {index | id},
++ *   tab.close {id?, confirmed?, keep_children?}, tab.rename {id?, name}, tab.move {id, index}, tab.select {index | id},
+  *   tab.next, tab.prev.
+- * Panes: pane.split {direction: "right" | "down", pane?, focus?}, pane.close {pane?}, pane.zoom {pane?},
++ * Panes: pane.split {direction: "right" | "down", pane?, focus?}, pane.close {pane?, confirmed?, keep_children?}, pane.zoom {pane?},
+  *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {direction}. Pane menus get target { pane, terminal }.
+- * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down", pane?, focus?}, terminal.kill {terminal},
++ * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down", pane?, focus?}, terminal.kill {terminal, confirmed?, keep_children?},
+  *   terminal.keep {terminal, place?, pane?, focus?} (an existing pane is returned; false never focuses it),
+  *   pane chooses the split target, or the space for a new tab. Explicit targets take precedence.
+  *   A closed/moved split target cancels async placement; a new-tab target must remain in its space.
+@@ -69,6 +69,11 @@
+  *   terminal.peek {terminal} (peek over the tab, with keep-as-tab and close),
+  *   terminal.show {terminal?, pane?} (shown in the pane for now, in place of its own), terminal.copy, terminal.paste,
+  *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
++ *   A team leader is a terminal with no live parent and live descendants; closing it opens the team-close dialog.
++ *   Scripts must pass confirmed: true. keep_children: true ends only the leader and preserves its whole subtree. Both team choices require core support.
++ *   confirmed: true with keep_children: false (default) ends every descendant, including kept/outlive members in other tabs. Ordinary members close directly.
++ *   tab.close targets the whole specified tab; true preserves descendant panes even in that tab and closes independent terminals.
++ *   Panes are removed only when the terminal is confirmed finished or absent. Failed/unsupported kills or live replies keep the pane and show a toast.
+  *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Herdr's view of the history: negative goes up; pages may be fractional).
+  * Agents: agent.next, agent.prev (the agents list's order), agent.focus {terminal} (sub-agents too).
+  * Layout (the shown layout's nodes by id): layout.toggle|show|hide {id}, layout.resize {id, px | weight},

@@ -36,7 +36,7 @@ assert.equal(projectActive(project, members, state, statuses, noCore, now), true
 project.tabs[0].changed_at = now - 86400001;
 assert.equal(projectActive(project, members, state, statuses, noCore, now), false, 'old tab activity does not emphasize the project');
 const titleSource = fs.readFileSync(path.join(__dirname, 'tab-title.js'), 'utf8');
-const { tabTitle, clean } = new Function(titleSource.replace(/^export /gm, '') + '\nreturn {tabTitle, clean};')();
+const { tabTitle, clean, runningCommand } = new Function(titleSource.replace(/^export /gm, '') + '\nreturn {tabTitle, clean, runningCommand};')();
 const titleTab = { id: 'session', name: '1', named: false };
 const titlePanes = [{ tab: 'session', terminal: 'lead', title: '◐ π > Office design', program: { agent: true, name: 'Oh My Pi (OMP)', key: 'omp' } }, { tab: 'session', terminal: 'worker', title: 'Worker task' }];
 assert.equal(tabTitle(titleTab, titlePanes), 'π > Office design');
@@ -46,6 +46,21 @@ titlePanes[0].title = '◐ π > Updated task';
 assert.equal(tabTitle(titleTab, titlePanes), 'π > Updated task');
 assert.equal(tabTitle(titleTab, [{ ...titlePanes[0], title: '/repo' }]), '1');
 assert.equal(tabTitle(titleTab, [{ ...titlePanes[0], tab: 'other' }]), '1');
+const commandTerminal = { foreground: { name: 'node', argv: ['npm run dev --platform=h5', '', '', ''] } };
+const commandRaw = new Map([['command', commandTerminal]]);
+const commandPane = { tab: 'session', terminal: 'command', title: 'command' };
+assert.equal(runningCommand(commandTerminal), 'npm run dev --platform=h5', 'process-title argv padding is omitted');
+assert.equal(tabTitle(titleTab, [commandPane], commandRaw), 'npm run dev --platform=h5', 'automatic terminal tabs follow the foreground command');
+assert.equal(tabTitle({ ...titleTab, named: true, name: 'My server' }, [commandPane], commandRaw), 'My server', 'explicit tab names remain unchanged');
+assert.equal(runningCommand({ foreground: { name: 'zsh', argv: ['-zsh', '-l'] } }), '', 'an interactive shell is not an active command');
+assert.equal(runningCommand({ foreground: { name: 'bash', argv: ['bash', 'script.sh'] } }), 'bash script.sh', 'a shell script remains a running command');
+assert.equal(runningCommand({ foreground: { name: 'python', argv: ['python', 'server.py', '--port', '8080'] } }), 'python server.py --port 8080');
+assert.equal(runningCommand({ foreground: { name: 'make' } }), 'make', 'a process name is usable when argv is unavailable');
+assert.equal(runningCommand(undefined), '');
+assert.equal(tabTitle(titleTab, [{ ...titlePanes[0], terminal: 'command' }], commandRaw), 'π > Updated task', 'Agent task titles stay intact');
+commandTerminal.foreground = { name: 'zsh', argv: ['-zsh'] };
+assert.equal(tabTitle(titleTab, [commandPane], commandRaw), 'command', 'idle terminals return to the existing title');
+commandTerminal.foreground = { name: 'node', argv: ['npm run dev --platform=h5'] };
 const rulesSource = fs.readFileSync(path.join(__dirname, 'project-bindings.js'), 'utf8');
 const homeSource = fs.readFileSync(path.join(__dirname, 'space-home.js'), 'utf8');
 const homeRules = new Function(homeSource.replace(/^export /gm, '') + '\nreturn {homeTab,sessionTabs,retainSpace};')();
@@ -53,7 +68,7 @@ const homeRules = new Function(homeSource.replace(/^export /gm, '') + '\nreturn 
 const rules = new Function(...Object.keys(homeRules), rulesSource.replace(/^import .*;\n/gm, '').replace(/^export /gm, '') + '\nreturn {normalizePath,projectKey,parseWorktrees,resolveProject,bindingFor,primarySpace,worktreeFor,rememberWorktrees,launchProject,mergeBindings,consumeProjectRequest,homeTab,sessionTabs,retainSpace};')(...Object.values(homeRules));
 const source = fs.readFileSync(path.join(__dirname, 'path-groups.js'), 'utf8');
 /** @type {typeof import('./path-groups.js')} */
-const { groupPaths, parentAgent, paneDirectory, spaceAgents, directoryNodes, teamNodes, tabNodes } = new Function(...Object.keys(rules), source.replace(/^import .*;\n/gm, '').replace(/^export /gm, '') + '\nreturn {groupPaths,parentAgent,paneDirectory,spaceAgents,directoryNodes,teamNodes,tabNodes};')(...Object.values(rules));
+const { groupPaths, parentAgent, paneDirectory, spaceAgents, directoryNodes, teamNodes, tabNodes, scopedTerminals } = new Function(...Object.keys(rules), source.replace(/^import .*;\n/gm, '').replace(/^export /gm, '') + '\nreturn {groupPaths,parentAgent,paneDirectory,spaceAgents,directoryNodes,teamNodes,tabNodes,scopedTerminals};')(...Object.values(rules));
 /** @param {string} id @param {number} [changed_at] @returns {any} */
 const tab = (id, changed_at = 0) => ({ id, changed_at, settled: false });
 /** @param {string} id @param {any[]} tabs @param {string|null} [machine] @returns {any} */
@@ -202,6 +217,9 @@ const elements = node => node?.nodes ? [node, ...node.nodes.flatMap(elements)] :
 const retainedSource = fs.readFileSync(path.join(__dirname, 'retained-parts.js'), 'utf8');
 const { RetainedParts } = new Function('View', 'div', retainedSource.replace(/^import .*;\n/gm, '').replace(/^export /gm, '') + '\nreturn {RetainedParts};')(class {}, element);
 const sidebarCommands = [];
+const sidebarOverlays = [];
+let windowFocus = null;
+let sidebarTheme = { chrome: '#101010', foreground: '#eeeeee', selected: '#24425b', accent: '#22a99a', working: '#5b8def', done: '#3fae6a' };
 const viewState = new Map([
   ['agent-columns.view', 'directory'],
   ['agent-columns.view-folded', { 'team-space::directory::/repo': true, 'team-space::agent::lead': false }],
@@ -209,11 +227,13 @@ const viewState = new Map([
 ]);
 const viewApi = {
   View: class {}, div: element, svg: element, image: element, h_flex: element, v_flex: element,
-  groupPaths, teamNodes, directoryNodes, tabNodes, ...homeRules, tabTitle, clean, sessionTime, staleSession, projectActive,
-  theme: () => ({ chrome: '#101010', accent: '#22a99a', working: '#5b8def', done: '#3fae6a' }), run: (name, args) => sidebarCommands.push([name, args]),
+  groupPaths, teamNodes, directoryNodes, tabNodes, scopedTerminals, ...homeRules, tabTitle, clean, runningCommand, sessionTime, staleSession, projectActive,
+  theme: () => sidebarTheme, run: (name, args) => sidebarCommands.push([name, args]),
   spaces: () => viewSpaces, panes: () => viewPanes,
+  focused: () => windowFocus,
   terminals: () => viewPanes.filter(p => p.terminal).map(p => ({ address: p.terminal, cwd: p.cwd, ...v4Raw.get(p.terminal) })),
   shared: key => viewState.get(key), setShared: (key, value) => viewState.set(key, value),
+  openOverlay: options => sidebarOverlays.push(options),
 };
 const sidebarSource = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8').replace(/^import .*;\n/gm, '').replace('export default class ', 'class ');
 const Sidebar = new Function(...Object.keys(viewApi), `${sidebarSource}\nreturn SpacesTabs;`)(...Object.values(viewApi));
@@ -277,12 +297,46 @@ for (const closed of [true, false]) {
   assert.equal(rows.some(node => node.props.id === 'sweep-agent-sub'), !closed, 'expanded working child carries its own activity sweep');
   assert.equal(sidebar.workingSince.lead, undefined, 'child work does not start an owner working timer');
 }
+viewState.set('agent-columns.view-folded', {});
+viewState.set('layout', 'office');
+viewState.set('agent-office.projects', [{ id: teamSpace.id, active: true }]);
+teamPanes[0].focused = true;
+for (const themeName of ['macos-light', 'atom-one-dark']) {
+  sidebarTheme = JSON.parse(fs.readFileSync(path.join(__dirname, '../../themes', `${themeName}.json`), 'utf8')).colors;
+  for (const mode of ['directory', 'team', 'default']) {
+    viewState.set('agent-columns.view', mode);
+    windowFocus = { terminal: 'sub', pane: 'sub' };
+    const rows = elements(sidebar.render());
+    assert.deepEqual(rows.filter(node => node.props.id?.startsWith('current-agent-')).map(node => node.props.id), ['current-agent-sub'], 'only actual window focus is marked, independent of remembered pane focus');
+    const current = rows.find(node => node.props.id === 'agent-team-space-sub');
+    assert.equal(current.props.bg, sidebarTheme.selected);
+    assert.ok(rows.some(node => node.props.id === 'status-dot-agent-sub'), 'working keeps its own status signal alongside exact focus');
+    assert.equal(rows.find(node => node.props.id === 'space-card-team-space').props.bg, sidebarTheme.chrome, 'active Space cannot paint every descendant selected');
+    const sameBlock = rows.find(node => node.props.id === `agent-team-space-${mode === 'team' ? 'lead' : mode === 'directory' ? 'grand' : 'lead'}`);
+    assert.notEqual(sameBlock.props.bg, sidebarTheme.selected, 'logical membership is distinct from current selection');
+    assert.equal(sameBlock.props.bg, sidebarTheme.foreground + '04');
+  }
+}
+windowFocus = { terminal: 'lead', shown: 'sub', pane: 'lead' };
+assert.deepEqual(elements(sidebar.render()).filter(node => node.props.id?.startsWith('current-agent-')).map(node => node.props.id), ['current-agent-sub'], 'terminal.show highlights the visible terminal');
+windowFocus = { pane: 'document', terminal: null };
+assert.equal(elements(sidebar.render()).some(node => node.props.id?.startsWith('current-agent-')), false, 'focusing a mod clears current session markers');
+windowFocus = null;
+delete teamPanes[0].focused;
+viewState.delete('layout'); viewState.delete('agent-office.projects');
 viewSpaces = [modSpace]; viewPanes = modPanes;
 viewState.set('workspace.project-bindings', {});
 viewState.set('agent-columns.view-folded', {});
+v4Raw.set('mixed-terminal', commandTerminal);
 for (const mode of ['directory', 'team', 'default']) {
   viewState.set('agent-columns.view', mode);
   const rendered = sidebar.render(), rows = elements(rendered);
+  const create = rows.find(node => node.props.id === `new-session-${modSpace.id}`);
+  assert.ok(create, `${mode} exposes a new session button on each Space`);
+  let createStopped = false;
+  create.props.on_click({}, { stop_propagation() { createStopped = true; } });
+  assert.equal(createStopped, true, 'creating a session does not toggle the Space');
+  assert.deepEqual(sidebarOverlays.pop(), { mod: 'space-home', kind: 'dialog', width: 860, height: 680, props: { launcher: true, space: modSpace.id } }, 'the launcher targets the clicked Space rather than the active one');
   for (const id of ['docs-before', 'docs-after']) {
     const row = rows.find(node => node.props.id === `grp-mods-tab-${id}`);
     assert(row, `${mode} renders a reachable mod-only tab`);
@@ -293,9 +347,68 @@ for (const mode of ['directory', 'team', 'default']) {
     assert.deepEqual(viewState.get('agent-columns.view-folded'), {}, 'mod-only navigation does not create an empty folded branch');
   }
   assert.equal(rows.filter(node => node.props.id === 'agent-mods-mixed-terminal').length, 1, 'mixed tabs render their terminal once');
+  assert.equal(rows.find(node => node.props.id === 'label-agent-mixed-terminal').nodes[0], 'npm run dev --platform=h5', 'every sidebar projection shows the foreground command on ordinary terminals');
+  const commandLabel = rows.find(node => node.props.id === 'label-agent-mixed-terminal');
+  assert.equal(commandLabel.props.flex_1, true, 'the command title owns the remaining row width and cannot lose it to a spacer');
+  assert.equal(commandLabel.props.line_height, '16px', 'command text uses pixel line height rather than a clipped 16-times multiplier');
   assert.equal(rows.some(node => node.props.id === 'grp-mods-tab-home-only'), false, 'dedicated homepage stays outside sidebar projections');
   assert.equal(rendered.props.pb + rows.find(node => node.props.id === 'spaces-header').props.h + rows.find(node => node.props.id === 'view-mode').props.h + rows.find(node => node.props.id === 'view-mode').props.mb, 72, 'fixed Spaces controls require 72px');
 }
+viewSpaces = [space('commands', [titleTab])];
+viewPanes = [{ ...commandPane, pane: 'command-pane' }];
+v4Raw.set('command', commandTerminal);
+let publisherClock = 10000;
+const Publisher = new Function('Date', ...Object.keys(viewApi), `${sidebarSource}\nreturn SpacesTabs;`)({ now: () => publisherClock }, ...Object.values(viewApi));
+const publisher = new Publisher();
+publisher.bindings = {};
+publisher.projectOwner = 'command-publisher';
+viewState.set('workspace.project-owner', publisher.projectOwner);
+publisher.publishOffices();
+assert.equal(viewState.get('workspace.tab-labels').session.name, 'npm run dev --platform=h5');
+publisherClock += 100;
+commandTerminal.foreground = { name: 'python', argv: ['python', 'server.py'] };
+publisher.publishOffices();
+publisherClock += 2000;
+publisher.publishOffices();
+assert.equal(viewState.get('workspace.tab-labels').session.name, 'python server.py', 'command changes publish after the existing title throttle even without another state change');
+publisherClock += 2000;
+commandTerminal.foreground = { name: 'zsh', argv: ['-zsh'] };
+publisher.publishOffices();
+assert.equal(viewState.get('workspace.tab-labels').session.name, 'command', 'Tab labels stop showing a completed command');
+commandTerminal.foreground = { name: 'node', argv: ['npm run dev --platform=h5'] };
+viewSpaces = [teamSpace];
+viewPanes = teamPanes.map(pane => ({ ...pane, tab: ["sub", "grand"].includes(pane.terminal) ? "t2" : pane.tab }));
+windowFocus = { space: "team-space", tab: "t1", pane: "lead", terminal: "lead" };
+for (const [mode, expected] of [["directory", ["lead", "other", "solo"]], ["team", ["lead", "sub", "grand"]], ["default", ["lead"]]]) {
+  viewState.set("agent-columns.view", mode);
+  publisher.publishOffices();
+  const scope = viewState.get("workspace.office-scope");
+  assert.deepEqual([...scope.terminals].sort(), [...expected].sort(), `${mode} Office scope follows the focused sidebar block, including cross-tab Teams`);
+  assert.equal(scope.space, "team-space");
+  assert.equal(scope.view, mode);
+}
+windowFocus = { space: "team-space", tab: "t1", pane: "lead", terminal: "lead", shown: "sub" };
+for (const [mode, expected] of [["directory", ["sub", "grand"]], ["team", ["lead", "sub", "grand"]], ["default", ["sub", "grand", "other", "plain"]]]) {
+  viewState.set("agent-columns.view", mode);
+  publisher.publishOffices();
+  assert.deepEqual([...viewState.get("workspace.office-scope").terminals].sort(), [...expected].sort(), `${mode} uses the shown terminal rather than the original pane`);
+}
+viewSpaces.push({ ...space("shown-space", [tab("shown-tab")]), folder: "/foreign" });
+viewPanes.push(vp("shown", "shown-tab", "/foreign", null));
+windowFocus = { ...windowFocus, shown: "shown" };
+publisher.publishOffices();
+assert.equal(viewState.get("workspace.office-scope").space, "shown-space", 'a shown terminal in another Space takes precedence over the original pane');
+assert.deepEqual(viewState.get("workspace.office-scope").terminals, ["shown"]);
+viewSpaces = [teamSpace];
+viewPanes = teamPanes.map(pane => ({ ...pane, tab: ["sub", "grand"].includes(pane.terminal) ? "t2" : pane.tab }));
+windowFocus = { space: "team-space", tab: "t2", pane: "plain", terminal: "plain" };
+viewState.set("agent-columns.view", "directory");
+publisher.publishOffices();
+assert.deepEqual(viewState.get("workspace.office-scope").terminals, ["plain"], 'changing only focus publishes the new exact directory');
+windowFocus = { space: "team-space", tab: "missing", pane: "mod-only", terminal: null };
+publisher.publishOffices();
+assert.deepEqual(viewState.get("workspace.office-scope").terminals, [], 'a mod-only or missing anchor never borrows another group');
+windowFocus = null;
 viewSpaces = [teamSpace]; viewPanes = teamPanes;
 viewState.set('workspace.project-bindings', { 'team-space': bindings.a });
 viewState.set('agent-columns.view', 'default');
@@ -344,7 +457,7 @@ sidebar.render();
 assert.deepEqual(dirtyParts(), [], 'poll freshness alone does not invalidate row visuals');
 const oldHoverTitle = teamPanes[0].title;
 teamPanes[0].title = 'Updated owner title';
-sidebar.render();
+assert.equal(elements(sidebar.render()).find(node => node.props.id === 'label-agent-lead').nodes[0], 'Updated owner title', 'title changes are visible in the parent row layout');
 assert.deepEqual(dirtyParts(), ['body-agent-team-space-lead'], 'a real title change invalidates only its own row body');
 sidebar.parts.sync(hoverContext);
 teamPanes[0].title = oldHoverTitle;
@@ -425,17 +538,33 @@ for (const mod of ['agent-columns', 'agent-columns-spaces']) {
   toggleBlock('spaces');
   assert.equal(blockCollapsed('spaces'), true);
   assert.deepEqual(tree.children[0], { id: 'spaces', size: { px: 38 }, min: 38 });
-  assert.deepEqual(tree.children[1], before.children[1]);
+  assert.deepEqual(tree.children[1], { ...before.children[1], size: { weight: 1 } }, 'the expanded block fills the released space');
   toggleBlock('agents');
   assert.equal(blockCollapsed('agents'), true);
   assert.deepEqual(tree.children[1], { id: 'agents', size: { px: 40 }, min: 40 });
   toggleBlock('spaces');
   assert.equal(blockCollapsed('spaces'), false);
-  assert.deepEqual(tree.children[0], before.children[0]);
+  assert.deepEqual(tree.children[0], { ...before.children[0], size: { weight: 1 } });
   toggleBlock('agents');
   assert.equal(blockCollapsed('agents'), false);
   toggleBlock('missing');
   assert.deepEqual(tree, before);
+  for (const sizes of [[{ px: 759 }, { px: 420 }], [{ weight: 1.8 }, { weight: 1.2 }]]) {
+    tree.children.forEach((child, index) => { child.size = sizes[index]; });
+    const expanded = structuredClone(tree);
+    for (let cycle = 0; cycle < 2; cycle++) {
+      toggleBlock('agents');
+      assert.deepEqual(tree.children.map(child => child.size), [{ weight: 1 }, { px: 40 }], 'collapsed Agents stays at the bottom after a divider drag');
+      toggleBlock('agents');
+      assert.deepEqual(tree, expanded, 'expanding restores both sides of the previous divider');
+    }
+    toggleBlock('agents');
+    toggleBlock('spaces');
+    toggleBlock('agents');
+    assert.deepEqual(tree.children.map(child => child.size), [{ px: 38 }, { weight: 1 }]);
+    toggleBlock('spaces');
+    assert.deepEqual(tree, expanded, 'either expansion order preserves the original split');
+  }
 }
 async function gitProjectChecks() {
   const os = require('node:os'); const { execFileSync } = require('node:child_process');

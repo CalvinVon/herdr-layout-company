@@ -80,7 +80,8 @@ export function reconcileService(previous, observation) {
 
 export function serviceForeground(terminal) {
   const foreground = terminal?.foreground;
-  if (!foreground || /^(?:zsh|bash|sh|fish|nu)$/i.test(foreground.name ?? '')) return null;
+  if (!foreground) return null;
+  if (/^(?:zsh|bash|sh|fish|nu)$/i.test(foreground.name ?? '') && !(foreground.argv ?? []).some(arg => /^-[a-z]*c[a-z]*$/i.test(arg))) return null;
   const command = (foreground.argv ?? []).join(' ');
   if (!/(?:serve|server|dev|start|listen|run|\.jar\b)/i.test(command)) return null;
   const name = command.match(/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?[\w:.-]+/)?.[0] ?? foreground.name ?? '服务';
@@ -90,7 +91,7 @@ export function serviceForeground(terminal) {
 export function activeSessionGoal(groups, agents, focus) {
   if (!focus) return null;
   const target = focus.shown || focus.terminal || focus.agent;
-  let agent = agents.find(item => item.address === target || (focus.pane && item.pane === focus.pane));
+  let agent = agents.find(item => item.address === target) ?? agents.find(item => focus.pane && item.pane === focus.pane);
   if (!agent && focus.tab) {
     const matches = agents.filter(item => item.tab === focus.tab);
     if (matches.length === 1) agent = matches[0];

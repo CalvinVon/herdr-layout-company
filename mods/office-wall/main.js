@@ -41,6 +41,7 @@ export default class OfficeWall extends View {
     const target = props() ?? {};
     this.roomKey = target.roomKey;
     this.roomName = target.roomName || "项目";
+    this.space = target.space;
     this.fileIds = Array.isArray(target.fileIds) ? new Set(target.fileIds) : null;
     this.serviceFile = target.serviceFile;
     this.services = Array.isArray(target.services) ? target.services : (target.services?.[this.roomKey] ?? []);
@@ -81,9 +82,11 @@ export default class OfficeWall extends View {
         const text = await readTextFile(this.serviceFile);
         if (text === null) throw new Error("服务快照不存在");
         const data = JSON.parse(text);
-        if (!data || typeof data !== "object" || Array.isArray(data) || (data[this.roomKey] !== undefined && !Array.isArray(data[this.roomKey]))) throw new Error("服务快照格式无效");
+        if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("服务快照格式无效");
+        const cards = this.fileIds ? data._workstationFiles?.[this.space] : data[this.roomKey];
+        if (cards !== undefined && !Array.isArray(cards)) throw new Error("服务快照格式无效");
         const fresh = typeof data._updatedAt === "number" && Date.now() - data._updatedAt < 20000;
-        this.services = (data[this.roomKey] ?? []).map(card => fresh ? card : { ...card, status: "unknown" });
+        if (cards !== undefined || !this.fileIds) this.services = (cards ?? []).map(card => fresh ? card : { ...card, status: "unknown" });
         this.serviceError = fresh ? "" : "服务快照未更新，状态未知。";
         if (data._removeError?.roomKey === this.roomKey && typeof data._removeError.id === "string") {
           delete this.hidden[data._removeError.id];
@@ -176,8 +179,8 @@ export default class OfficeWall extends View {
         .child(v_flex().id("office-wall-goal-detail").flex_1().min_h(0).overflow_y_scrollbar().gap(10)
           .child(div().whitespace_normal().child(goal?.text || goal?.name || "暂无目标")));
     }
-    for (const card of services) rows.push({ ...card, observed: true, pinned: pinIds.has(card.id) });
-    for (const card of this.pins) if (!services.some(service => service.id === card.id)) rows.push({ ...card, pinned: true, observed: false });
+    for (const card of services) rows.push({ ...card, observed: Boolean(card.kind) || Array.isArray(card.urls) || !pinIds.has(card.id), pinned: pinIds.has(card.id) });
+    for (const card of this.pins) if (!this.fileIds && !services.some(service => service.id === card.id)) rows.push({ ...card, pinned: true, observed: false });
     const visibleRows = this.fileIds ? rows.filter(card => card.kind === "file" && this.fileIds.has(card.id)) : rows;
     const cards = visibleRows.map((card, index) => {
       const saved = this.pins.find(item => item.id === card.id);

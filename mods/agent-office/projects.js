@@ -24,17 +24,19 @@ export class ProjectSelection {
   }
   /** @param {any[]} rooms @param {any} focus @param {any} request */
   choose(rooms, focus, request) {
+    const target = focus?.shown || focus?.terminal || focus?.agent;
+    const room = (target ? rooms.find(room => room.members.some(member => member.terminal === target)) : null)
+      ?? (focus?.pane ? rooms.find(room => room.members.some(member => member.pane === focus.pane)) : null);
     if (focus?.space && focus.space !== this.lastSpace) {
-      const changed = rooms.find(room => room.target?.space === focus.space || room.members.some((/** @type {any} */ member) => member.space === focus.space));
+      const changed = room ?? rooms.find(room => room.target?.space === focus.space || room.members.some((/** @type {any} */ member) => member.space === focus.space));
       if (changed) this.selected = changed.id;
       this.lastSpace = focus.space;
     }
-    const room = rooms.find(room => room.members.some((/** @type {any} */ member) => member.pane === focus?.pane));
     if (room) {
-      const member = room.members.find((/** @type {any} */ member) => member.pane === focus.pane);
+      const member = room.members.find(member => target && member.terminal === target) ?? room.members.find(member => member.pane === focus.pane);
       this.targets[room.id] = member;
       room.target = member;
-      const key = `${room.id}:${focus.pane}`;
+      const key = `${room.id}:${member.terminal ?? member.pane}`;
       if (key !== this.lastFocus) { this.selected = room.id; this.lastFocus = key; }
     }
     if (request?.token !== undefined && request.token !== this.lastRequest) {

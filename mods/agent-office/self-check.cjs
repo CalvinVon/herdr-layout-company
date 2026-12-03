@@ -44,7 +44,7 @@ const agents = [
   { address: 'd', pane: 'pane-d', status: 'idle', focused: false, space_name: 'repo', tab: 'solo-tab' },
 ];
 /** @param {string} pane @param {string} tab @param {string} space */
-const member = (pane, tab, space) => ({ pane, terminal: pane, tab, space });
+const member = (pane, tab, space) => ({ pane, terminal: agents.find(agent => agent.pane === pane)?.address ?? pane, tab, space });
 /** @type {any[]} */
 const groups = [
   { id: 'alpha', name: 'epower-thanos-app', folder: '/alpha', machine: null, target: { space: 'space-a' }, members: [member('pane-a', 'shared-tab', 'space-a'), member('pane-d', 'solo-tab', 'space-a'), member('pane-b', 'shared-tab', 'space-a')] },
@@ -58,26 +58,38 @@ let focus = { pane: 'pane-a', space: 'space-a' };
 const noRows = () => [];
 /** @type {Record<string, any>} */
 const sharedValues = {};
+function publishWallScope(project, terminals) {
+  const focusKey = JSON.stringify([focus?.shown, focus?.terminal, focus?.agent, focus?.pane, focus?.tab, focus?.space]);
+  const scope = { roomKey: project.projectKey, space: project.id, view: sharedValues['agent-columns.view'] ?? 'directory', focusKey, terminals };
+  sharedValues['workspace.office-scope'] = { ...scope, key: JSON.stringify(scope) };
+}
 const openedFiles = [];
 const paneCalls = [];
+const overlays = [];
+let liveTerminals = [];
 let livePanes = [];
 let zoom = 1;
 globalThis.window = { paint_path: () => element(), is_window_active: () => true };
-const env = { ...model, ...artifacts, View: class {}, div: element, svg: element, Scrollbar: { vertical: element }, VirtualListScrollHandle: { new: () => ({ scroll_to_item() {} }) }, v_virtual_list: (id, count, sizes, key, render) => element().id(id).children(render({ start: 0, end: count })), PathBuilder: { fill: () => ({ add_polygon() {}, build: () => ({}) }) }, A, T, D, S, agents: () => agents, terminals: noRows, spaces: noRows, panes: () => livePanes, machines: noRows,
-  focused: () => focus, shared: (/** @type {string} */ key) => key === 'workspace.office-groups' ? groups : sharedValues[key],
-  setShared(/** @type {string} */ key, /** @type {any} */ value) { sharedValues[key] = value; }, run(command, args) { paneCalls.push({ command, args }); }, openOverlay() {}, exec(command, args) { openedFiles.push({ command, args }); return Promise.resolve({ code: 0 }); }, window: () => ({ platform: 'macos' }), settings: () => ({ zoom }), hc() {}, writeTextFile() {} };
+const env = { ...model, ...artifacts, View: class {}, div: element, svg: element, Scrollbar: { vertical: element }, VirtualListScrollHandle: { new: () => ({ scroll_to_item() {} }) }, v_virtual_list: (id, count, sizes, key, render) => element().id(id).children(render({ start: 0, end: count })), PathBuilder: { fill: () => ({ add_polygon() {}, build: () => ({}) }) }, A, T, D, S, agents: () => agents, terminals: () => liveTerminals, spaces: noRows, panes: () => livePanes, machines: noRows,
+  focused: () => focus, shared: (/** @type {string} */ key) => key === 'workspace.office-groups' ? sharedValues[key] ?? groups : sharedValues[key],
+  setShared(/** @type {string} */ key, /** @type {any} */ value) { sharedValues[key] = value; }, run(command, args) { paneCalls.push({ command, args }); }, openOverlay(request) { overlays.push(request); }, exec(command, args) { openedFiles.push({ command, args }); return Promise.resolve({ code: 0 }); }, window: () => ({ platform: 'macos' }), settings: () => ({ zoom }), hc() {}, writeTextFile() {} };
+Object.assign(env, load('publications.js', env));
 const Office = load('main.js', env).default;
 const cx = { timer: { every() {}, after() {} }, notify() {}, spawn() {} };
 const office = new Office(); office.init({}, cx);
 livePanes = [{ pane: 'pane-a', zoomed: false }];
-office.focusEmployee(agents[0], { click_count: 1 });
+office.currentProject = groups[0];
+const employeeGeometry = T.officeGeometry(1200, 250, 3, office.currentProject);
+const employeeDesk = office.deskAt(0, employeeGeometry.deskPos(0), employeeGeometry, agents[0], {});
+employeeDesk.props.on_click({ click_count: 1 });
 assert.deepEqual(paneCalls.splice(0), [{ command: 'pane.focus', args: { pane: 'pane-a' } }]);
-office.focusEmployee(agents[0], { click_count: 2 });
+employeeDesk.props.on_click({ click_count: 2 });
 assert.deepEqual(paneCalls.splice(0), [{ command: 'pane.focus', args: { pane: 'pane-a' } }, { command: 'pane.zoom', args: { pane: 'pane-a' } }]);
 livePanes[0].zoomed = true;
-office.focusEmployee(agents[0], { click_count: 2 });
+employeeDesk.props.on_click({ click_count: 2 });
 assert.deepEqual(paneCalls.splice(0), [{ command: 'pane.focus', args: { pane: 'pane-a' } }]);
 livePanes = [];
+office.currentProject = null;
 Object.assign(office, {
   room: noRows, prop: element, person: element, interns: noRows, graduates: noRows, leavers: noRows, kitty: element,
   /** @param {string} address @param {string} spot @param {number} x @param {number} y */
@@ -129,6 +141,11 @@ scene(23); assert.equal(office.currentProject.id, 'alpha'); assert.equal(office.
 agents[0].focused = false; assert.deepEqual(lamps(scene(23)), []);
 agents[0].status = 'working'; assert.deepEqual(lamps(scene(23)), ['desk-lamp-0']);
 agents[1].focused = true; assert.deepEqual(lamps(scene(23)), ['desk-lamp-0', 'desk-lamp-1']);
+const focusBeforeShown = focus;
+focus = { ...focus, shown: 'c', terminal: 'a' };
+scene(23); assert.equal(office.currentProject.id, 'beta', 'a terminal shown from another Space must select its actual office');
+focus = focusBeforeShown;
+scene(23); assert.equal(office.currentProject.id, 'alpha', 'returning from a shown terminal must restore the original pane office');
 const sleeping = office.screen('idle', true, 4, false), active = office.screen('idle', true, 4, true);
 assert.notEqual(active.props.bg, sleeping.props.bg);
 assert.equal(sleeping.nodes.some((/** @type {any} */ node) => node.props?.['loop:left']), true);
@@ -143,6 +160,11 @@ assert.equal(selection.choose(rooms(), { pane: null, space: 'space-empty' }, nul
 assert.equal(selection.choose(rooms(), { pane: 'pane-c', space: 'space-c' }, null).id, 'beta');
 assert.equal(selection.choose(rooms(), { pane: 'pane-c', space: 'space-c' }, { id: 'empty', token: 1 }).id, 'empty');
 assert.equal(selection.choose(rooms(), { pane: 'pane-c', space: 'space-c' }, { id: 'empty', token: 2 }).id, 'empty');
+assert.equal(selection.choose(rooms(), { shown: 'c', terminal: 'a', pane: 'pane-a', space: 'space-a' }, null).id, 'beta');
+assert.equal(selection.targets.beta.pane, 'pane-c');
+assert.equal(selection.choose(rooms(), { terminal: 'a', pane: 'pane-a', space: 'space-a' }, null).id, 'alpha');
+assert.equal(selection.choose(rooms(), { terminal: 'c', pane: 'pane-a', space: 'space-a' }, null).id, 'beta', 'explicit terminal focus must precede the source pane');
+assert.equal(selection.choose(rooms(), { agent: 'c', pane: 'pane-a', space: 'space-a' }, null).id, 'beta', 'agent-block focus must precede the source pane');
 assert.equal(model.projectRooms(groups, agents, T.themeFor, { alpha: { pane: 'closed' } }).find((/** @type {any} */ room) => room.id === 'alpha').target.pane, 'pane-b');
 sharedValues['agent-office.requested-project'] = { id: 'empty', token: 99 };
 const reopened = new Office(); reopened.init({}, cx);
@@ -192,7 +214,11 @@ assert.equal(numberAt('office-count-working'), 0); assert.equal(numberAt('office
 assert.equal(numberAt('office-count-idle'), 0); assert.equal(numberAt('office-count-napping'), 1); assert.equal(numberAt('office-count-interns'), 1);
 assert.ok(find(wallRoot, 'office-service-wall'));
 const originalWallProject = office.currentProject;
-office.currentProject = { ...originalWallProject, projectKey: 'local:test', machine: null };
+office.currentProject = { ...originalWallProject, projectKey: 'local:test', machine: null,
+  members: [...originalWallProject.members, { terminal: 't1', pane: 'service-pane', tab: 'service-tab' }] };
+liveTerminals = [{ address: 't1', state: 'live', pid: 71, foreground: { pid: 72 } }];
+office.wallIdentities = new Map([['t1', { createdMs: 101, processKey: '71' }]]);
+publishWallScope(office.currentProject, ['t1', 'web', 'drn']);
 office.wallCards['local:test'] = { t1: { id: 't1', name: 'web', status: 'running', urls: ['http://localhost:8081/'], qr: Array.from({ length: 21 }, () => Array(21).fill(true)) } };
 const serviceWall = { nodes: office.room(1400, 250, T.officeGeometry(1400, 250, 3, office.currentProject), { top: '#abc', bottom: '#def' }, [], [], Date.now(), null) };
 assert.ok(text(serviceWall).includes('http://localhost:8081/'));
@@ -211,7 +237,9 @@ const pairedWall = { nodes: office.room(1400, 250, T.officeGeometry(1400, 250, 3
 assert.ok(text(pairedWall).includes('http://192.0.2.1:3000/'));
 assert.ok(text(pairedWall).includes('http://localhost:8081/'));
 assert.ok(text(pairedWall).includes('drn'));
-office.wallExtras = { 'local:test': [{ id: 'goal:t1', kind: 'goal', name: '当前会话目标', text: '修复二维码', tasks: [{ text: '检查二维码', status: 'done' }, { text: '验证长任务可以换行显示', status: 'in_progress' }] }, { id: 'agent:1', kind: 'note', name: '关键结论', text: '接口已确认', published: true }, { id: 'agent:2', kind: 'file', name: '可视化报告', path: '/tmp/report.html', source: 'Agent · t1', published: true }] };
+office.wallExtras = { 'local:test': [{ id: 'goal:t1', kind: 'goal', name: '当前会话目标', text: '修复二维码', tasks: [{ text: '检查二维码', status: 'done' }, { text: '验证长任务可以换行显示', status: 'in_progress' }] }, { id: 'agent:1', kind: 'note', name: '关键结论', text: '接口已确认', published: true }, { id: 'agent:2', kind: 'file', name: '可视化报告', path: '/tmp/report.html', source: 'Agent · t1', published: true, roomKey: 'local:test', origin: 'local', author: { terminal: 't1', createdMs: 101 } }] };
+office.wallTasks = office.wallExtras['local:test'][0].tasks;
+office.wallTasksScopeKey = office.currentWallScope().key;
 const extendedWall = { nodes: office.room(1600, 250, T.officeGeometry(1600, 250, 3, office.currentProject), { top: '#abc', bottom: '#def' }, [], [], Date.now(), null) };
 assert.ok(text(extendedWall).includes('修复二维码'));
 assert.ok(text(extendedWall).includes('接口已确认'));
@@ -245,6 +273,58 @@ let stopped = false;
 fileCard.props.on_click({}, { stop_propagation() { stopped = true; }, spawn(fn) { fn({ notify() {} }); } });
 assert.equal(stopped, true);
 assert.deepEqual(openedFiles.at(-1), { command: 'open', args: ['/tmp/report.html'] });
+publishWallScope(office.currentProject, ['web']);
+const scopedWall = { nodes: office.room(1600, 250, T.officeGeometry(1600, 250, 3, office.currentProject), { top: '#abc', bottom: '#def' }, [], [], Date.now(), null) };
+assert.ok(text(scopedWall).includes('http://localhost:8081/'));
+assert.ok(!text(scopedWall).includes('http://192.0.2.1:3000/'), 'a service outside the projected group must leave the wall');
+assert.equal(find(scopedWall, 'office-wall-file-0'), undefined, 'a file owned outside the projected group must leave the delivery board');
+assert.equal(find(scopedWall, 'office-wall-goal-link'), undefined, 'a goal outside the projected group must leave the delivery board');
+assert.equal(find(scopedWall, 'office-todo-scroll'), undefined, 'the previous projection TODOs must not appear in the new group');
+const legacyFile = { id: 'legacy-file', kind: 'file', name: '历史项目报告', path: '/tmp/legacy.html', roomKey: 'local:test', author: { terminal: 'retired', createdMs: 99 } };
+const manualFile = { id: 'manual-file', kind: 'file', name: '手动项目文档', path: '/tmp/manual.md', url: '' };
+office.wallExtras['local:test'].push(legacyFile);
+office.wallPins['local:test'] = [manualFile];
+office.currentProject.members.push({ terminal: 'parent', pane: 'parent-pane', tab: 'parent-tab' });
+liveTerminals.push({ address: 'parent', state: 'live', created_ms: 202 });
+office.wallExtras['local:test'].find(card => card.id === 'agent:2').workstation = { terminal: 'parent', createdMs: 202, space: office.currentProject.id };
+publishWallScope(office.currentProject, ['web', 'parent']);
+const legacyWall = { nodes: office.room(1600, 250, T.officeGeometry(1600, 250, 3, office.currentProject), { top: '#abc', bottom: '#def' }, [], [], Date.now(), null) };
+assert.ok(text(legacyWall).includes(legacyFile.name), 'a historical file with no verified live owner must remain on its project wall');
+assert.ok(text(legacyWall).includes(manualFile.name), 'a manually pinned project file must remain on the wall');
+assert.ok(!text(legacyWall).includes('可视化报告'), 'a verified author outside the scope must not fall back to an in-scope parent workstation');
+const overviewBeforeLegacy = office.overviewSnapshot;
+sharedValues['workspace.office-groups'] = [office.currentProject];
+office.render(cx);
+assert.deepEqual([...office.artifactFiles.keys()], ['t1'], 'a verified out-of-scope author keeps their own files; historical and manual files never bind to another desk');
+const previousArchiveFocus = focus, previousArchiveView = sharedValues['agent-columns.view'];
+const archiveProject = { ...office.currentProject, id: 'archive-space', members: groups[0].members };
+const archiveOffice = new Office(); archiveOffice.init({}, cx);
+const archiveFile = (id, owner, createdMs) => ({ id, kind: 'file', name: `${owner} 文档 ${id}`, path: `/tmp/${id}.md`, roomKey: archiveProject.projectKey, author: { terminal: owner, createdMs } });
+const aliceFile = archiveFile('alice-doc', 'a', 1001), bobFiles = [archiveFile('bob-doc-1', 'b', 1002), archiveFile('bob-doc-2', 'b', 1002)];
+archiveOffice.wallExtras[archiveProject.projectKey] = [aliceFile, ...bobFiles, legacyFile, manualFile];
+sharedValues['workspace.office-groups'] = [archiveProject];
+liveTerminals = [{ address: 'a', state: 'live', created_ms: 1001 }, { address: 'b', state: 'live', created_ms: 1002 }];
+focus = { pane: 'pane-a', terminal: 'a', space: archiveProject.id, tab: 'shared-tab' };
+for (const mode of ['directory', 'team', 'default']) {
+  sharedValues['agent-columns.view'] = mode;
+  publishWallScope(archiveProject, ['a']);
+  const scene = archiveOffice.render(cx);
+  assert.ok(find(scene, 'artifact-bag-a') && find(scene, 'artifact-bag-b'), `${mode}: every visible employee retains their own document bag`);
+  assert.equal(text(find(scene, 'artifact-count-b')), '2');
+  assert.ok(!text(find(scene, 'office-service-wall')).includes(bobFiles[0].name), 'the board still excludes the other focused group');
+  publishWallScope(archiveProject, ['b']);
+  assert.ok(find(archiveOffice.render(cx), 'artifact-bag-a'), 'switching the focused group must not hide another visible employee archive');
+}
+delete sharedValues['workspace.office-scope'];
+assert.ok(find(archiveOffice.render(cx), 'artifact-bag-b'), 'a missing focus snapshot must not hide verified workstation documents');
+archiveOffice.wallExtras[archiveProject.projectKey] = [aliceFile];
+assert.equal(find(archiveOffice.render(cx), 'artifact-bag-b'), undefined, 'removing the last owned file removes only that employee bag');
+focus = previousArchiveFocus;
+if (previousArchiveView === undefined) delete sharedValues['agent-columns.view']; else sharedValues['agent-columns.view'] = previousArchiveView;
+delete sharedValues['workspace.office-groups'];
+office.overviewSnapshot = overviewBeforeLegacy;
+delete sharedValues['workspace.office-scope'];
+liveTerminals = [];
 office.currentProject = originalWallProject;
 assert.ok(text(wallRoot).includes(wallAgents[0].space_name));
 assert.ok(find(wallRoot, 'office-party')); assert.ok(find(wallRoot, 'call-remote/t1'));
@@ -304,7 +384,7 @@ async function weatherChecks() {
  } finally { global.fetch = oldFetch; }
 }
 const weatherVerification = weatherChecks();
-const documentProject = { id: 'documents', projectKey: 'docs', name: 'Documents', machine: null };
+const documentProject = { id: 'documents', projectKey: 'docs', name: 'Documents', folder: '/documents', machine: null };
 const documentAgent = { address: 'author', tab: 'documents', status: 'idle' };
 const documentFiles = [
   { id: 'md', kind: 'file', name: '技术方案', path: '/tmp/技术方案.MD' },
@@ -354,8 +434,13 @@ for (const count of [1, 3, 5, 12, 1000]) {
     assert.ok(find(bag, `artifact-paper-author-file-${Math.min(count, 5) - 1}`).props.top >= 0);
   }
 }
+sharedValues['workspace.office-groups'] = [documentProject];
+const externalOpens = openedFiles.length;
 office.openArtifactBag([documentFiles[0]], { spawn(fn) { fn({ notify() {} }); } });
-assert.deepEqual(openedFiles.at(-1), { command: 'open', args: [documentFiles[0].path] });
+assert.equal(openedFiles.length, externalOpens, 'Markdown workstation files must open in the native preview');
+assert.equal(overlays.at(-1).mod, 'files-markdown');
+assert.deepEqual(overlays.at(-1).props.publication, { path: documentFiles[0].path, roomKey: documentProject.projectKey, roomName: documentProject.name, space: documentProject.id, cwd: documentProject.folder, on: null });
+delete sharedValues['workspace.office-groups'];
 let listRequest;
 env.openOverlay = request => { listRequest = request; };
 const BagOffice = load('main.js', env).default;

@@ -1,0 +1,1164 @@
+--- a/crates/herdr-core/src/api.rs
++++ b/crates/herdr-core/src/api.rs
+@@ -24,6 +24,8 @@
+     "automatic_input",
+     "restart_environment",
+     "put_chunks",
++    "terminal.kill.keep_children",
++    "terminal.kill.all_children",
+ ];
+ pub const FINISHED_LINES: usize = 1000;
+ /// Terminal identity variables replaced by the core's defaults unless explicitly overridden.
+@@ -91,9 +93,9 @@
+     "terminal.get" => terminal_get, TerminalParams => Public,
+         "One terminal's facts, live or finished.",
+         errors ["not_found", "machine_unknown"];
+-    "terminal.kill" => terminal_kill, TerminalParams => Public,
+-        "End the program: hangup, then terminate, then kill. Returns the observed result.",
+-        errors ["not_found", "machine_unknown", "unavailable"];
++    "terminal.kill" => terminal_kill, KillParams => Public,
++        "End the program: hangup, then terminate, then kill. With keep_children, detach live direct children as roots and preserve their subtrees. With all_children, end every descendant, including kept and outliving children. The two options are mutually exclusive. Returns the observed result.",
++        errors ["not_found", "machine_unknown", "unavailable", "needs_update", "invalid_params"];
+     "terminal.rm" => terminal_rm, TerminalParams => RemoveResult,
+         "Remove a finished terminal.",
+         errors ["not_found", "machine_unknown", "live", "unavailable"];
+@@ -325,13 +327,50 @@
+     result
+ }
+ 
+-async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
+-    let id = resolve(core, &p.terminal)?;
+-    if core.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+-        core.lock().killing.insert(id);
++async fn terminal_kill(core: Ctx<'_>, p: KillParams) -> Result<Public, RpcError> {
++    if p.keep_children && p.all_children {
++        return Err(RpcError::invalid_params("keep_children and all_children are mutually exclusive"));
++    }
++    let id = resolve(core, &p.target.terminal)?;
++    if p.all_children {
++        crate::remote::close_tree(core, &[id]).await?;
++        core.saw(p.target.caller.as_deref(), id);
++        core.flush_saved().await?;
++        return record(core, id).map(Public);
++    }
++    let (live, children) = {
++        let mut st = core.lock();
++        let live = st.reg.terminals.get(&id).is_some_and(|t| t.is_live());
++        if live && p.keep_children && st.killing.contains(&id) {
++            return Err(RpcError::new("unavailable", "the terminal is already closing", "wait for it to finish"));
++        }
++        let children = if live && p.keep_children {
++            let children = crate::remote::child_lines(&st, id, "terminal.kill.keep_children")?;
++            core.detach_children(&mut st, &crate::terminals::address(id));
++            st.reg.terminals.get_mut(&id).expect("resolved").afar.clear();
++            children
++        } else {
++            Vec::new()
++        };
++        if live {
++            st.killing.insert(id);
++            core.save(&st);
++        }
++        (live, children)
++    };
++    if let Err(e) = crate::remote::detach_afar(core, id, &children).await {
++        let mut st = core.lock();
++        st.killing.remove(&id);
++        if let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) {
++            t.afar.extend(children.iter().map(|(machine, _)| machine.clone()));
++        }
++        core.save(&st);
++        return Err(e);
++    }
++    if live {
+         core.kill(&[id]).await;
+     }
+-    core.saw(p.caller.as_deref(), id); // covers the exit it caused
++    core.saw(p.target.caller.as_deref(), id); // covers the exit it caused
+     let result = record(core, id).map(Public);
+     core.flush_saved().await?;
+     result
+--- a/crates/herdr-core/src/api/types.rs
++++ b/crates/herdr-core/src/api/types.rs
+@@ -317,6 +317,21 @@
+ }
+ 
+ #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
++pub struct KillParams {
++    #[command(flatten)]
++    #[serde(flatten)]
++    pub target: TerminalParams,
++    /// Detach live direct children as roots and preserve their subtrees before ending this program.
++    #[arg(long, conflicts_with = "all_children")]
++    #[serde(default)]
++    pub keep_children: bool,
++    /// End this terminal and every descendant, including kept and outliving children.
++    #[arg(long, conflicts_with = "keep_children")]
++    #[serde(default)]
++    pub all_children: bool,
++}
++
++#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+ pub struct ListParams {
+     /// Include finished terminals.
+     #[arg(long)]
+--- a/crates/herdr-core/src/api/run.rs
++++ b/crates/herdr-core/src/api/run.rs
+@@ -94,6 +94,23 @@
+     template: Option<crate::templates::Template>,
+ ) -> Result<Terminal, RpcError> {
+     not_stopping(&core.lock())?;
++    let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
++    let parent = match (&p.parent, &p.caller) {
++        (Some(parent), _) => Some(crate::terminals::address(resolve(core, parent)?)),
++        (None, Some(caller)) if !p.no_parent && from_afar => {
++            caller.split_once('/').and_then(|(_, t)| crate::terminals::parse_id(t)).map(|_| caller.clone())
++        }
++        (None, Some(caller)) if !p.no_parent => crate::terminals::parse_id(caller)
++            .filter(|id| {
++                let st = core.lock();
++                st.reg.terminals.contains_key(id) || st.closing.contains(id)
++            })
++            .map(crate::terminals::address),
++        _ => None,
++    };
++    if let Some(id) = parent.as_deref().and_then(crate::terminals::parse_id) {
++        core.lock().accepting_children(id)?;
++    }
+     core.ensure_holder().await.map_err(|e| {
+         RpcError::new(
+             "unavailable",
+@@ -108,7 +125,6 @@
+         None => settings.headless()?,
+     };
+     // A caller on another machine has no folder here: home, then.
+-    let from_afar = p.caller.as_deref().is_some_and(|c| c.contains('/'));
+     let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
+     let env = child_env(crate::platform::program_env().await, p.env.clone());
+     let identity = format!(
+@@ -118,21 +134,12 @@
+     )
+     .trim()
+     .to_string();
+-    // Set once, at start: an explicit parent, else the calling terminal.
+-    let parent = match (&p.parent, &p.caller) {
+-        (Some(parent), _) => Some(crate::terminals::address(resolve(core, parent)?)),
+-        // Started from a terminal on the machine that dialed in: `desktop/t3`.
+-        (None, Some(caller)) if !p.no_parent && from_afar => {
+-            caller.split_once('/').and_then(|(_, t)| crate::terminals::parse_id(t)).map(|_| caller.clone())
+-        }
+-        (None, Some(caller)) if !p.no_parent => crate::terminals::parse_id(caller)
+-            .filter(|id| core.lock().reg.terminals.contains_key(id))
+-            .map(crate::terminals::address),
+-        _ => None,
+-    };
+     let (id, rx) = {
+         let mut st = core.lock();
+         not_stopping(&st)?;
++        if let Some(id) = parent.as_deref().and_then(crate::terminals::parse_id) {
++            st.accepting_children(id)?;
++        }
+         let instance = st
+             .current()
+             .ok_or_else(|| {
+--- a/crates/herdr-core/src/cli.rs
++++ b/crates/herdr-core/src/cli.rs
+@@ -1,8 +1,8 @@
+ //! `hc`: one API call per command. Tables for people, JSON when piped or `--json`.
+ 
+ use crate::api::{
+-    AttachParams, ExecParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams, ReadParams, RunParams,
+-    SendParams, SubscribeParams, TerminalParams, WaitParams,
++    AttachParams, ExecParams, InterruptParams, KeysParams, KillParams, LabelParams, ListParams, PutParams, ReadParams,
++    RunParams, SendParams, SubscribeParams, TerminalParams, WaitParams,
+ };
+ use crate::client;
+ use crate::paths::Paths;
+@@ -43,8 +43,8 @@
+     Ls(ListParams),
+     /// Show one terminal.
+     Get(TerminalParams),
+-    /// End a terminal's program (hangup, then escalate).
+-    Kill(TerminalParams),
++    /// End a terminal's program; --keep-children preserves its children's subtrees.
++    Kill(KillParams),
+     /// Remove a finished terminal.
+     Rm(TerminalParams),
+     /// Set labels (key=value; key= removes).
+@@ -220,6 +220,17 @@
+ 
+ fn call(paths: &Paths, method: &str, params: Value) -> Result<Value, RpcError> {
+     let stream = client::connect_or_start(paths)?;
++    if method == "terminal.kill" && (params["keep_children"] == true || params["all_children"] == true) {
++        let feature = if params["all_children"] == true { "terminal.kill.all_children" } else { "terminal.kill.keep_children" };
++        let hello = client::call(&stream, "hello", json!({"generation": crate::api::GENERATION}))?;
++        if !hello["features"].as_array().is_some_and(|f| f.iter().any(|f| f == feature)) {
++            return Err(RpcError::new(
++                "needs_update",
++                format!("this core does not support {feature}"),
++                "activate an hc core supporting this kill mode first",
++            ));
++        }
++    }
+     client::call(&stream, method, params).map_err(|e| client::explain_closed(paths, e))
+ }
+ 
+@@ -433,7 +444,7 @@
+             Out { json: r, human }
+         }
+         Cmd::Kill(mut p) => {
+-            (p.terminal, p.caller) = (pick(p.terminal)?, Some(caller()));
++            (p.target.terminal, p.target.caller) = (pick(p.target.terminal)?, Some(caller()));
+             let r = call("terminal.kill", to(&p))?;
+             let human = describe(&r);
+             Out { json: r, human }
+--- a/crates/herdr-core/src/cli/tests.rs
++++ b/crates/herdr-core/src/cli/tests.rs
+@@ -105,6 +105,15 @@
+     let Cmd::Wait(p) = parsed(&["wait", "t3", "--output", "ready"]) else { panic!() };
+     assert_eq!(to(&p)["output"], "ready");
+ 
++    let Cmd::Kill(p) = parsed(&["kill", "t3", "--keep-children"]) else { panic!() };
++    assert_eq!(to(&p), json!({"terminal": "t3", "caller": null, "keep_children": true, "all_children": false}));
++    let default: KillParams = serde_json::from_value(json!({"terminal": "t3"})).unwrap();
++    assert!(!default.keep_children);
++    assert!(!default.all_children);
++    let Cmd::Kill(p) = parsed(&["kill", "--all-children", "t3"]) else { panic!() };
++    assert!(p.all_children);
++    assert!(Cli::try_parse_from(["hc", "kill", "t3", "--all-children", "--keep-children"]).is_err());
++
+     let Cmd::Run(p) = parsed(&["run", "--label", "a=1", "--label", "b=x=y", "--label", "a=2", "sh", "-c", "true"])
+     else {
+         panic!()
+--- a/crates/herdr-core/src/help.txt
++++ b/crates/herdr-core/src/help.txt
+@@ -9,7 +9,8 @@
+   get <t>                     show one terminal
+   attach [t]                  put this terminal on it (ctrl+\ detaches)
+   read <t>                    print its screen and history
+-  kill <t>                    end its program
++  kill <t> [--keep-children]   end its program (flag preserves children's subtrees)
++                              --all-children closes every descendant, including outliving children
+   rm <t>                      remove a finished terminal
+   label <t> k=v...            set labels
+   keep <t> [--off]            replace lost programs with a shell (also run --keep)
+--- a/crates/herdr-core/src/runtime.rs
++++ b/crates/herdr-core/src/runtime.rs
+@@ -82,6 +82,8 @@
+     pub holders: Vec<Link>,
+     pub pending: HashMap<u32, oneshot::Sender<Result<crate::terminals::Terminal, String>>>,
+     pub killing: HashSet<u32>,
++    /// Closed teams stay fenced until restart so delayed runs cannot recreate removed members.
++    pub closing: HashSet<u32>,
+     pub stopping: bool,
+     pub machines: Vec<crate::machines::Machine>,
+     /// The line to each machine, by its core id, and the task keeping it up.
+@@ -94,7 +96,7 @@
+     pub peer_lines: HashMap<String, (usize, Arc<crate::remote::Line>)>,
+     /// Notes from other machines for parents here, until typed.
+     pub afar_notes: HashMap<u32, Vec<String>>,
+-    /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
++    /// Remote runs in flight: (parent, machine) -> (runs pending, retain callback grant).
+     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
+     /// What a machine must hear once its line is back (a parent here finished).
+     pub machine_outbox: HashMap<String, Vec<serde_json::Value>>,
+@@ -123,6 +125,15 @@
+ }
+ 
+ impl State {
++    pub(crate) fn accepting_children(&self, parent: u32) -> Result<(), crate::rpc::RpcError> {
++        if self.killing.contains(&parent) || self.closing.contains(&parent) {
++            return Err(crate::rpc::RpcError::new(
++                "unavailable", "the parent terminal is closing", "start without a parent",
++            ));
++        }
++        Ok(())
++    }
++
+     /// The holder that runs terminal `id`.
+     pub fn link(&self, id: u32) -> Option<&Link> {
+         let instance = self.reg.terminals.get(&id)?.holder.as_deref()?;
+@@ -851,6 +862,29 @@
+         crate::api::forget_puts(st, |t| t.terminal == id);
+         let _ = std::fs::remove_dir_all(crate::put::dir(&self.paths.state, id));
+         self.save(st);
++    }
++
++    /// Unbind only live direct children: their descendants keep their own parents.
++    pub(crate) fn detach_children(&self, st: &mut State, parent: &str) {
++        let children: Vec<_> = st
++            .reg
++            .terminals
++            .values()
++            .filter(|t| t.is_live() && t.parent.as_deref() == Some(parent))
++            .map(|t| t.id())
++            .collect();
++        for id in &children {
++            let child = st.reg.terminals.get_mut(id).expect("listed child");
++            let was = child.clone();
++            child.parent = None;
++            child.die_with_parent = false;
++            let record = serde_json::to_value(crate::terminals::Public(child.clone())).unwrap_or_default();
++            self.emit_from(st, "created", *id, record, Some(&was));
++        }
++        if !children.is_empty() {
++            self.save(st);
++            self.changed.notify_waiters();
++        }
+     }
+ 
+     pub fn signal(&self, st: &State, id: u32, signal: i32) {
+--- a/crates/herdr-core/src/remote.rs
++++ b/crates/herdr-core/src/remote.rs
+@@ -24,6 +24,8 @@
+ type Waiting = (oneshot::Sender<Value>, Option<(Sink, bool)>);
+ 
+ mod put;
++mod children;
++pub use children::{child_lines, close_tree, detach_afar, orphaned, orphaned_afar};
+ mod run;
+ mod viewers;
+ use run::forward_once;
+@@ -75,6 +77,17 @@
+         })
+     }
+ 
++    fn require_kill_feature(&self, machine: &str, feature: &str) -> Result<(), RpcError> {
++        if !self.features.iter().any(|f| f == feature) {
++            return Err(RpcError::new(
++                "needs_update",
++                format!("{machine}'s hc does not support {feature}"),
++                "activate an hc core supporting this kill mode on that machine first",
++            ));
++        }
++        Ok(())
++    }
++
+     fn close(&self) {
+         let mut pending = lock(&self.pending);
+         self.closed.store(true, Ordering::Relaxed);
+@@ -123,6 +136,11 @@
+         sink: Option<(Sink, bool)>,
+         deadline: Duration,
+     ) -> Result<Value, RpcError> {
++        if matches!(method, "terminal.kill" | "$/orphaned")
++            && let Some(feature) = children::kill_feature(&params)?
++        {
++            self.require_kill_feature(machine, feature)?;
++        }
+         let id = self.next.fetch_add(1, Ordering::Relaxed);
+         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+         // Too big for one frame would end the whole line: refuse just this call.
+@@ -557,8 +575,8 @@
+     let mirror = st.mirrors.entry(m.id.clone()).or_default();
+     let (record, was) = match kind {
+         "created" | "restarted" => {
+-            mirror.insert(address.into(), data.clone());
+-            (data.clone(), None)
++            let was = mirror.insert(address.into(), data.clone());
++            (data.clone(), was)
+         }
+         "removed" => match mirror.remove(address) {
+             Some(record) => (record.clone(), Some(record)),
+@@ -739,42 +757,6 @@
+             save_peers(core, st);
+         }
+     }
+-}
+-
+-/// A parent here finished: machines it started work on end its children that
+-/// asked to die with it (once the line is back, if it is down).
+-pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
+-    let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone()).unwrap_or_default();
+-    let message = json!({"jsonrpc": "2.0", "method": "$/orphaned", "params": {"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent))}});
+-    for id in afar {
+-        match st.lines.get(&id) {
+-            Some(LineState::Connected(line)) => line.message(&message),
+-            _ => st.machine_outbox.entry(id).or_default().push(message.clone()),
+-        }
+-    }
+-}
+-
+-/// From a peer: its terminal `parent` finished. Children here that asked to
+-/// die with it end.
+-pub async fn orphaned(core: &Arc<Core>, conn: Option<&Arc<Conn>>, params: &Value) -> Result<Value, RpcError> {
+-    let from_peer = conn.is_some_and(|c| core.lock().peer_lines.values().any(|(k, _)| *k == conn_key(c)));
+-    let Some(address) = params["parent"].as_str().filter(|_| from_peer).and_then(|p| peer_address(core, p)) else {
+-        return Err(RpcError::new("denied", "only a core that dialed in says its terminals finished", ""));
+-    };
+-    let kids: Vec<u32> = {
+-        let mut st = core.lock();
+-        let kids: Vec<u32> = st
+-            .reg
+-            .terminals
+-            .values()
+-            .filter(|t| t.is_live() && t.die_with_parent && t.parent.as_deref() == Some(address.as_str()))
+-            .map(|t| t.id())
+-            .collect();
+-        st.killing.extend(&kids);
+-        kids
+-    };
+-    core.kill(&kids).await;
+-    Ok(json!({}))
+ }
+ 
+ /// An address on a core that dialed in, as parents from there are kept here
+--- /dev/null
++++ b/crates/herdr-core/src/remote/children.rs
+@@ -0,0 +1,193 @@
++//! Parent completion and preserving children across cores.
++
++use super::*;
++
++pub(super) fn kill_feature(params: &Value) -> Result<Option<&'static str>, RpcError> {
++    let flag = |key| match params.get(key) {
++        None => Ok(false),
++        Some(Value::Bool(value)) => Ok(*value),
++        _ => Err(RpcError::invalid_params(format!("{key} must be a boolean"))),
++    };
++    match (flag("keep_children")?, flag("all_children")?) {
++        (true, true) => Err(RpcError::invalid_params("keep_children and all_children are mutually exclusive")),
++        (true, false) => Ok(Some("terminal.kill.keep_children")),
++        (false, true) => Ok(Some("terminal.kill.all_children")),
++        (false, false) => Ok(None),
++    }
++}
++
++/// A parent here finished: machines it started work on end its children that
++/// asked to die with it (once the line is back, if it is down).
++pub fn orphaned_afar(core: &Core, st: &mut State, parent: u32) {
++    let afar = st.reg.terminals.get(&parent).map(|t| t.afar.clone()).unwrap_or_default();
++    let message = json!({"jsonrpc": "2.0", "method": "$/orphaned", "params": {"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent))}});
++    for id in afar {
++        match st.lines.get(&id) {
++            Some(LineState::Connected(line)) => line.message(&message),
++            _ => st.machine_outbox.entry(id).or_default().push(message.clone()),
++        }
++    }
++}
++
++/// Check every child core before changing anything: an older core ignores unknown params.
++pub fn child_lines(st: &State, parent: u32, feature: &str) -> Result<Vec<(String, Arc<Line>)>, RpcError> {
++    if st.afar_runs.keys().any(|(id, _)| *id == parent) {
++        return Err(RpcError::new("unavailable", "a remote child is still starting", "retry once it has started"));
++    }
++    st.reg.terminals[&parent]
++        .afar
++        .iter()
++        .map(|id| {
++            let line = match st.lines.get(id) {
++                Some(LineState::Connected(line)) if !line.closed.load(Ordering::Relaxed) => line,
++                _ => return Err(RpcError::new(
++                    "unavailable",
++                    "a child core is not connected; the parent was kept running",
++                    "reconnect every child core before preserving the children",
++                )),
++            };
++            let name = st.machines.iter().find(|m| &m.id == id).map_or(id.as_str(), |m| m.name.as_str());
++            line.require_kill_feature(name, feature)?;
++            Ok((id.clone(), line.clone()))
++        })
++        .collect()
++}
++
++/// Children must acknowledge their saved detachment before we end their parent.
++pub async fn detach_afar(core: &Core, parent: u32, children: &[(String, Arc<Line>)]) -> Result<(), RpcError> {
++    for (id, line) in children {
++        let params = json!({"parent": format!("{}/{}", core.info.id, crate::terminals::address(parent)), "keep_children": true});
++        let deadline = deadline_for(core, "terminal.kill", &params);
++        line.call(id, "$/orphaned", params, deadline).await.map_err(|e| {
++            RpcError::new(
++                &e.kind,
++                format!("could not confirm remote child detachment: {}; the parent was not signaled", e.message),
++                "some children may already be detached; check the team and reconnect before retrying",
++            )
++        })?;
++    }
++    Ok(())
++}
++
++fn descendants(st: &State, roots: &[u32]) -> Vec<u32> {
++    let mut ids: Vec<_> = roots.iter().copied().filter(|id| st.reg.terminals.contains_key(id)).collect();
++    let mut seen: std::collections::HashSet<_> = ids.iter().copied().collect();
++    let mut at = 0;
++    while at < ids.len() {
++        let parent = &st.reg.terminals[&ids[at]].address;
++        for child in st.reg.terminals.values().filter(|t| t.parent.as_deref() == Some(parent.as_str())) {
++            if seen.insert(child.id()) {
++                ids.push(child.id());
++            }
++        }
++        at += 1;
++    }
++    ids
++}
++
++/// Fence the complete tree before any signals or remote calls can let a member launch more work.
++pub async fn close_tree(core: &Core, roots: &[u32]) -> Result<(), RpcError> {
++    let (live, fences, remote) = {
++        let mut st = core.lock();
++        let ids = descendants(&st, roots);
++        let mut remote = Vec::new();
++        for &id in &ids {
++            if st.reg.terminals[&id].is_live() && st.killing.contains(&id) {
++                return Err(RpcError::new("unavailable", "a team terminal is already closing", "retry after it finishes"));
++            }
++            let lines = child_lines(&st, id, "terminal.kill.all_children")?;
++            if !lines.is_empty() {
++                remote.push((id, lines));
++            }
++        }
++        let live: Vec<_> = ids.iter().copied().filter(|id| st.reg.terminals[id].is_live()).collect();
++        let fences: Vec<_> = ids.into_iter().filter(|id| !st.closing.contains(id)).collect();
++        st.closing.extend(&fences);
++        st.killing.extend(&live);
++        for (id, _) in &remote {
++            st.reg.terminals.get_mut(id).expect("selected member").afar.clear();
++        }
++        core.save(&st);
++        (live, fences, remote)
++    };
++    for (parent, lines) in &remote {
++        for (machine, line) in lines {
++            let params = json!({"parent": format!("{}/{}", core.info.id, crate::terminals::address(*parent)), "all_children": true});
++            let deadline = deadline_for(core, "terminal.kill", &params);
++            if let Err(e) = line.call(machine, "$/orphaned", params, deadline).await {
++                {
++                    let mut st = core.lock();
++                    for id in &fences { st.closing.remove(id); }
++                    for id in &live { st.killing.remove(id); }
++                    for (id, lines) in &remote {
++                        if let Some(t) = st.reg.terminals.get_mut(id) {
++                            t.afar.extend(lines.iter().map(|(machine, _)| machine.clone()));
++                        }
++                    }
++                    core.save(&st);
++                }
++                core.flush_saved().await?;
++                return Err(RpcError::new(
++                    &e.kind,
++                    format!("could not close every remote member: {}; local team terminals were not signaled", e.message),
++                    "some remote members may already have ended; reconnect and retry the whole-team close",
++                ));
++            }
++        }
++    }
++    core.kill(&live).await;
++    core.flush_saved().await?;
++    let remaining = {
++        let mut st = core.lock();
++        let mut remaining = false;
++        for id in &live {
++            if st.reg.terminals.get(id).is_some_and(|t| t.is_live()) {
++                st.killing.remove(id);
++                remaining = true;
++            }
++        }
++        remaining
++    };
++    if remaining {
++        return Err(RpcError::new("unavailable", "some team terminals are still running", "check their holders before retrying"));
++    }
++    Ok(())
++}
++
++/// From a peer: its terminal `parent` finished. Children here that asked to
++/// die with it end.
++pub async fn orphaned(core: &Arc<Core>, conn: Option<&Arc<Conn>>, params: &Value) -> Result<Value, RpcError> {
++    let from_peer = conn.is_some_and(|c| core.lock().peer_lines.values().any(|(k, _)| *k == conn_key(c)));
++    let Some(address) = params["parent"].as_str().filter(|_| from_peer).and_then(|p| peer_address(core, p)) else {
++        return Err(RpcError::new("denied", "only a core that dialed in says its terminals finished", ""));
++    };
++    match kill_feature(params)? {
++        Some("terminal.kill.keep_children") => {
++            core.detach_children(&mut core.lock(), &address);
++            core.flush_saved().await?;
++            return Ok(json!({}));
++        }
++        Some("terminal.kill.all_children") => {
++            let roots: Vec<_> = core.lock().reg.terminals.values()
++                .filter(|t| t.parent.as_deref() == Some(&address)).map(|t| t.id()).collect();
++            close_tree(core, &roots).await?;
++            return Ok(json!({}));
++        }
++        _ => {}
++    }
++    let kids: Vec<u32> = {
++        let mut st = core.lock();
++        let kids: Vec<u32> = st
++            .reg
++            .terminals
++            .values()
++            .filter(|t| t.is_live() && t.die_with_parent && t.parent.as_deref() == Some(address.as_str()))
++            .map(|t| t.id())
++            .collect();
++        st.killing.extend(&kids);
++        kids
++    };
++    core.kill(&kids).await;
++    Ok(json!({}))
++}
++
+--- a/crates/herdr-core/src/remote/run.rs
++++ b/crates/herdr-core/src/remote/run.rs
+@@ -14,23 +14,23 @@
+ }
+ 
+ impl<'a> RunGrant<'a> {
+-    fn start(core: &'a Core, m: &Machine, method: &str, params: &Value) -> Option<Self> {
++    fn start(core: &'a Core, m: &Machine, method: &str, params: &Value) -> Result<Option<Self>, RpcError> {
+         // An explicit parent is resolved on the destination, not on this core.
+         if method != "terminal.run" || params["no_parent"] == true || !params["parent"].is_null() {
+-            return None;
++            return Ok(None);
+         }
+-        let caller = crate::addr::local(params["caller"].as_str()?, &core.info.id, &core.info.name).ok()?;
+-        let parent = crate::terminals::parse_id(caller)?;
++        let Some(caller) = params["caller"].as_str() else { return Ok(None) };
++        let Ok(caller) = crate::addr::local(caller, &core.info.id, &core.info.name) else { return Ok(None) };
++        let Some(parent) = crate::terminals::parse_id(caller) else { return Ok(None) };
+         let key = (parent, m.id.clone());
+         let mut st = core.lock();
+-        let t = st.reg.terminals.get(&parent)?;
+-        if t.afar.contains(&m.id) && !st.afar_runs.contains_key(&key) {
+-            return None; // A previous launch already made this grant permanent.
+-        }
+-        st.afar_runs.entry(key.clone()).or_default().0 += 1;
+-        st.reg.terminals.get_mut(&parent)?.afar.insert(m.id.clone());
++        st.accepting_children(parent)?;
++        let Some(t) = st.reg.terminals.get(&parent) else { return Ok(None) };
++        let established = t.afar.contains(&m.id);
++        st.afar_runs.entry(key.clone()).or_insert((0, established)).0 += 1;
++        st.reg.terminals.get_mut(&parent).expect("resolved parent").afar.insert(m.id.clone());
+         core.save(&st);
+-        Some(Self { core, key, keep: true })
++        Ok(Some(Self { core, key, keep: true }))
+     }
+ 
+     fn answered(mut self, result: &Result<Value, RpcError>) {
+@@ -90,7 +90,7 @@
+             format!("hc machine update {}", m.name),
+         ));
+     }
+-    let grant = RunGrant::start(core, m, method, &params);
++    let grant = RunGrant::start(core, m, method, &params)?;
+     let result = line.call(&m.name, method, params, deadline).await;
+     if let Some(grant) = grant {
+         grant.answered(&result);
+--- a/crates/herdr-core/src/remote/run/tests.rs
++++ b/crates/herdr-core/src/remote/run/tests.rs
+@@ -31,8 +31,8 @@
+             .create(crate::terminals::NewTerminal { argv: vec!["true".into()], ..Default::default() }, 0)
+             .unwrap();
+         let params = json!({"caller": format!("here/{}", crate::terminals::address(parent))});
+-        let a = RunGrant::start(&core, &machine, "terminal.run", &params).unwrap();
+-        let b = RunGrant::start(&core, &machine, "terminal.run", &params).unwrap();
++        let a = RunGrant::start(&core, &machine, "terminal.run", &params).unwrap().unwrap();
++        let b = RunGrant::start(&core, &machine, "terminal.run", &params).unwrap().unwrap();
+         a.answered(&first.unwrap());
+         assert!(core.lock().reg.terminals[&parent].afar.contains("away"), "another run still needs the grant");
+         match second {
+@@ -41,7 +41,9 @@
+         }
+         assert_eq!(core.lock().reg.terminals[&parent].afar.contains("away"), retained);
+         if retained {
+-            assert!(RunGrant::start(&core, &machine, "terminal.run", &params).is_none());
++            let next = RunGrant::start(&core, &machine, "terminal.run", &params).unwrap().unwrap();
++            assert_eq!(child_lines(&core.lock(), parent, "terminal.kill.keep_children").err().unwrap().kind, "unavailable");
++            next.answered(&failed());
+             assert!(core.lock().reg.terminals[&parent].afar.contains("away"));
+         }
+         assert!(core.lock().afar_runs.is_empty());
+--- a/crates/herdr-core/src/remote/tests.rs
++++ b/crates/herdr-core/src/remote/tests.rs
+@@ -2,6 +2,193 @@
+ use crate::events::{Filter, Sink};
+ use crate::paths::Paths;
+ use std::sync::atomic::AtomicBool;
++
++#[tokio::test]
++async fn all_children_fences_launches_and_releases_live_members_after_remote_failure() {
++    for success in [false, true] {
++        let root = crate::test_tmp().join(format!("hc-all-children-{}", crate::platform::random_hex()));
++        let paths = Paths {
++            socket: root.join("core.sock"), holder_socket: root.join("holder.sock"),
++            state: root.clone(), config: root.join("config.toml"),
++        };
++        paths.create_dirs().unwrap();
++        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
++        let machine: Machine = serde_json::from_value(json!({
++            "name": "away", "target": "away", "id": "away", "host": "away", "version": "test"
++        })).unwrap();
++        let (frames, mut rx) = mpsc::unbounded_channel();
++        let line = Line::new(frames, &json!({"features": ["terminal.kill.all_children"]}));
++        let (members, unrelated) = {
++            let mut st = core.lock();
++            let mut members = Vec::new();
++            for _ in 0..3 {
++                let parent = members.last().map(|id| crate::terminals::address(*id));
++                let id = st.reg.create(crate::terminals::NewTerminal {
++                    argv: vec!["sleep".into()], parent, keep: true, die_with_parent: false,
++                    ..Default::default()
++                }, now_ms()).unwrap();
++                members.push(id);
++            }
++            let unrelated = st.reg.create(crate::terminals::NewTerminal {
++                argv: vec!["sleep".into()], ..Default::default()
++            }, now_ms()).unwrap();
++            st.reg.terminals.get_mut(&members[0]).unwrap().afar.insert(machine.id.clone());
++            st.lines.insert(machine.id.clone(), LineState::Connected(line.clone()));
++            (members, unrelated)
++        };
++        {
++        let call = crate::api::Call { core: &core, conn: None, plain: None };
++        let request = crate::api::dispatch(&call, "terminal.kill", json!({
++            "terminal": crate::terminals::address(members[0]), "all_children": true
++        }));
++        tokio::pin!(request);
++        let frame = tokio::select! {
++            frame = rx.recv() => frame.unwrap(),
++            result = &mut request => panic!("close ended before remote acknowledgement: {result:?}"),
++        };
++        let remote: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
++        assert_eq!(remote["method"], "$/orphaned");
++        assert_eq!(remote["params"]["all_children"], true);
++        for &parent in &members {
++            for outlive in [false, true] {
++                let address = crate::terminals::address(parent);
++                let local = crate::api::dispatch(&call, "terminal.run", json!({
++                    "argv": ["sleep", "100"], "caller": address, "outlive_parent": outlive
++                })).await.unwrap_err();
++                assert_eq!(local.kind, "unavailable");
++                let remote = forward_once(&core, &machine, "terminal.run", json!({
++                    "argv": ["sleep", "100"], "caller": format!("here/{address}"), "outlive_parent": outlive
++                })).await.unwrap_err();
++                assert_eq!(remote.kind, "unavailable");
++            }
++        }
++        assert!(rx.try_recv().is_err(), "a remote launch escaped the closing tree");
++        assert!(core.lock().accepting_children(unrelated).is_ok());
++        if success {
++            line.take_reply(json!({"id": remote["id"], "result": {}}));
++            assert_eq!(request.await.unwrap()["state"], "finished");
++            let mut st = core.lock();
++            assert!(members.iter().all(|id| !st.reg.terminals[id].is_live()));
++            assert!(st.reg.terminals[&unrelated].is_live());
++            core.remove(&mut st, members[0]);
++            drop(st);
++            let late = crate::api::dispatch(&call, "terminal.run", json!({
++                "argv": ["sleep", "100"], "caller": crate::terminals::address(members[0])
++            })).await.unwrap_err();
++            assert_eq!(late.kind, "unavailable", "a delayed run escaped after its parent record was removed");
++        } else {
++            line.take_reply(crate::rpc::response(remote["id"].clone(), Err(RpcError::new("unavailable", "lost peer", ""))));
++            assert_eq!(request.await.unwrap_err().kind, "unavailable");
++            let st = core.lock();
++            assert!(members.iter().all(|id| st.reg.terminals[id].is_live()));
++            assert!(st.reg.terminals[&unrelated].is_live());
++            assert!(st.killing.is_empty());
++            assert!(st.closing.is_empty());
++            assert!(st.reg.terminals[&members[0]].afar.contains(&machine.id));
++            assert!(members.iter().all(|id| st.accepting_children(*id).is_ok()));
++        }
++        }
++        core.flush_saved().await.unwrap();
++        drop(core);
++        let _ = std::fs::remove_dir_all(root);
++    }
++}
++
++#[tokio::test]
++async fn invalid_kill_modes_never_reach_an_old_core() {
++    for flags in [json!({"keep_children": "true"}), json!({"all_children": "true"}), json!({"keep_children": true, "all_children": true})] {
++        let (frames, mut rx) = mpsc::unbounded_channel();
++        let line = Line::new(frames, &json!({}));
++        let mut params = flags;
++        params["terminal"] = "t7".into();
++        let result = line.call("away", "terminal.kill", params, Duration::from_secs(1)).await;
++        assert_eq!(result.unwrap_err().kind, "invalid_params");
++        assert!(rx.try_recv().is_err());
++    }
++}
++
++#[tokio::test]
++async fn kill_modes_require_support_before_forwarding() {
++    for mode in ["keep_children", "all_children"] {
++    for features in [json!([]), json!([format!("terminal.kill.{mode}")])] {
++        for keep_children in [false, true] {
++            let (frames, mut rx) = mpsc::unbounded_channel();
++            let line = Line::new(frames, &json!({"features": features}));
++            let mut params = json!({"terminal": "nested/t7"});
++            params[mode] = keep_children.into();
++            let send = line.call("away", "terminal.kill", params.clone(), Duration::from_secs(1));
++            tokio::pin!(send);
++            if keep_children && features.as_array().unwrap().is_empty() {
++                assert_eq!(send.await.unwrap_err().kind, "needs_update");
++                assert!(rx.try_recv().is_err(), "an old server must never receive the kill");
++                assert!(lock(&line.pending).is_empty());
++            } else {
++                let frame = tokio::select! {
++                    frame = rx.recv() => frame.unwrap(),
++                    result = &mut send => panic!("call finished before forwarding: {result:?}"),
++                };
++                let request: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
++                assert_eq!(request["params"], params);
++                line.take_reply(json!({"id": request["id"], "result": {"state": "finished"}}));
++                assert_eq!(send.await.unwrap()["state"], "finished");
++            }
++        }
++    }
++    }
++}
++
++#[tokio::test]
++async fn kill_modes_refuse_unsupported_or_disconnected_child_cores_without_mutation() {
++    for mode in ["keep_children", "all_children"] {
++    for connected in [false, true] {
++        let root = crate::test_tmp().join(format!("hc-keep-children-{}", crate::platform::random_hex()));
++        let paths = Paths {
++            socket: root.join("core.sock"),
++            holder_socket: root.join("holder.sock"),
++            state: root.clone(),
++            config: root.join("config.toml"),
++        };
++        paths.create_dirs().unwrap();
++        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
++        let (frames, mut rx) = mpsc::unbounded_channel();
++        let (parent, child) = {
++            let mut st = core.lock();
++            let parent = st.reg.create(crate::terminals::NewTerminal { argv: vec!["sleep".into()], ..Default::default() }, 0).unwrap();
++            let child = st.reg.create(crate::terminals::NewTerminal {
++                argv: vec!["sleep".into()],
++                parent: Some(crate::terminals::address(parent)),
++                die_with_parent: true,
++                ..Default::default()
++            }, 0).unwrap();
++            st.reg.terminals.get_mut(&parent).unwrap().afar.insert("old".into());
++            if connected {
++                st.lines.insert("old".into(), LineState::Connected(Line::new(frames, &json!({}))));
++            }
++            (parent, child)
++        };
++        let call = crate::api::Call { core: &core, conn: None, plain: None };
++        let mut params = json!({"terminal": crate::terminals::address(parent)});
++        params[mode] = true.into();
++        let err = crate::api::dispatch(&call, "terminal.kill", params).await.unwrap_err();
++        assert_eq!(err.kind, if connected { "needs_update" } else { "unavailable" });
++        {
++            let st = core.lock();
++            assert!(st.reg.terminals[&parent].is_live());
++            assert!(st.reg.terminals[&child].is_live());
++            assert_eq!(st.reg.terminals[&child].parent, Some(crate::terminals::address(parent)));
++            assert!(st.reg.terminals[&child].die_with_parent);
++            assert!(st.reg.terminals[&parent].afar.contains("old"));
++            assert!(st.killing.is_empty());
++            assert!(st.closing.is_empty());
++            assert!(st.accepting_children(parent).is_ok());
++        }
++        assert!(rx.try_recv().is_err(), "neither a keep request nor an orphan notification may reach an old core");
++        core.flush_saved().await.unwrap();
++        drop(core);
++        let _ = std::fs::remove_dir_all(root);
++    }
++    }
++}
+ 
+ #[tokio::test]
+ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
+--- /dev/null
++++ b/crates/herdr-core/tests/keep_children.rs
+@@ -0,0 +1,168 @@
++#![cfg(unix)]
++
++mod common;
++
++use common::*;
++use serde_json::json;
++
++#[test]
++fn keep_children_ends_the_pm_and_preserves_members_and_their_subtrees() {
++    let s = Session::new();
++    let ancestor = run(&s, &["sleep", "100"]);
++    let pm = run(&s, &["--parent", &ancestor, "sleep", "100"]);
++    let member = run(&s, &["--parent", &pm, "sleep", "100"]);
++    let worker = run(&s, &["--parent", &member, "sleep", "100"]);
++    let independent = run(&s, &["sleep", "100"]);
++    let outliving = run(&s, &["--parent", &pm, "--outlive-parent", "sleep", "100"]);
++    let finished = run(&s, &["--parent", &pm, "true"]);
++    wait_until("finished member", || get(&s, &finished)["state"] == "finished");
++    let mut events = s.connect();
++    events.call(1, "events.subscribe", json!({"children_of": pm}));
++
++    assert_eq!(s.json(&["kill", "--keep-children", &pm])["state"], "finished");
++    let detached = next_event(&mut events, |e| e["params"]["terminal"] == member);
++    assert_eq!(detached["params"]["type"], "created");
++    assert_eq!(detached["params"]["data"]["address"], member);
++    assert_eq!(detached["params"]["data"]["state"], "live");
++    assert!(detached["params"]["data"]["parent"].is_null());
++    assert_eq!(detached["params"]["data"]["die_with_parent"], false);
++    for t in [&member, &outliving] {
++        let record = get(&s, t);
++        assert_eq!(record["state"], "live", "{record}");
++        assert!(record["parent"].is_null(), "{record}");
++        assert_eq!(record["die_with_parent"], false, "{record}");
++    }
++    assert_eq!(get(&s, &finished)["parent"], pm);
++    assert_eq!(get(&s, &worker)["parent"], member);
++    assert_eq!(get(&s, &worker)["state"], "live");
++    assert_eq!(get(&s, &ancestor)["state"], "live");
++    assert_eq!(get(&s, &independent)["state"], "live");
++
++    let registry: serde_json::Value =
++        serde_json::from_slice(&std::fs::read(s.root.join("state/herdr-core/test/terminals.json")).unwrap()).unwrap();
++    let saved = registry["terminals"].as_object().unwrap().values().find(|t| t["address"] == member).unwrap();
++    assert!(saved["parent"].is_null(), "{saved}");
++    assert_eq!(saved["die_with_parent"], false);
++    s.json(&["kill", &ancestor]);
++    assert_eq!(get(&s, &member)["state"], "live");
++    assert_eq!(get(&s, &worker)["state"], "live");
++}
++
++#[test]
++fn default_kill_still_closes_descendants_and_leaves_unrelated_terminals() {
++    let s = Session::new();
++    let pm = run(&s, &["sleep", "100"]);
++    let member = run(&s, &["--parent", &pm, "sleep", "100"]);
++    let worker = run(&s, &["--parent", &member, "sleep", "100"]);
++    let independent = run(&s, &["sleep", "100"]);
++    let result = s.connect().call(1, "terminal.kill", json!({"terminal": pm}));
++    assert_eq!(result["result"]["state"], "finished", "{result}");
++    wait_until("default descendant cleanup", || get(&s, &worker)["state"] == "finished");
++    assert_eq!(get(&s, &member)["state"], "finished");
++    assert_eq!(get(&s, &independent)["state"], "live");
++}
++
++#[test]
++fn keep_children_accepts_a_leaf_and_a_finished_target_without_rewriting_history() {
++    let s = Session::new();
++    let pm = run(&s, &["sleep", "100"]);
++    assert_eq!(s.json(&["kill", "--keep-children", &pm])["state"], "finished");
++    let before = get(&s, &pm);
++    let result = s.connect().call(1, "terminal.kill", json!({"terminal": pm, "keep_children": true}));
++    assert_eq!(result["result"], before);
++}
++
++#[test]
++fn keep_children_survives_nested_remote_forwarding() {
++    let away = Session::new();
++    let mut middle = Session::new();
++    middle.env.push(fake_ssh(&middle, &[("away", &away)]));
++    middle.json(&["machine", "add", "away"]);
++    let mut origin = Session::new();
++    origin.env.push(fake_ssh(&origin, &[("middle", &middle)]));
++    origin.json(&["machine", "add", "middle"]);
++    let pm = run(&away, &["sleep", "100"]);
++    let member = run(&away, &["--parent", &pm, "sleep", "100"]);
++    let worker = run(&away, &["--parent", &member, "sleep", "100"]);
++    let independent = run(&away, &["sleep", "100"]);
++    let address = format!("middle/away/{pm}");
++    let mut children = middle.connect();
++    children.call(1, "events.subscribe", json!({"children_of": format!("away/{pm}")}));
++    assert_eq!(origin.json(&["kill", "--keep-children", &address])["state"], "finished");
++    let detached = next_event(&mut children, |event| {
++        event["params"]["type"] == "created"
++            && event["params"]["terminal"] == format!("away/{member}")
++            && event["params"]["data"]["parent"].is_null()
++    });
++    assert_eq!(detached["params"]["data"]["state"], "live");
++    assert!(get(&away, &member)["parent"].is_null());
++    assert_eq!(get(&away, &member)["state"], "live");
++    assert_eq!(get(&away, &worker)["state"], "live");
++    assert_eq!(get(&away, &worker)["parent"], member);
++    assert_eq!(get(&away, &independent)["state"], "live");
++    wait_until("forwarded parent event reaches the mirror", || {
++        let mut events = middle.connect();
++        let snapshot = events.call(1, "events.subscribe", json!({"terminal": format!("away/{member}")}));
++        snapshot["result"]["terminals"][0]["address"] == format!("away/{member}")
++            && snapshot["result"]["terminals"][0]["parent"].is_null()
++    });
++}
++
++#[test]
++fn keep_children_detaches_remote_members_before_their_parent_exits() {
++    let away = Session::new();
++    let mut s = Session::new();
++    s.env.push(fake_ssh(&s, &[("away", &away)]));
++    s.json(&["machine", "add", "away"]);
++    let pm = run(&s, &["sleep", "100"]);
++    let output = s
++        .cmd()
++        .env("HC_TERMINAL_ID", &pm)
++        .args(["--json", "run", "--bg", "--on", "away", "sleep", "100"])
++        .output()
++        .unwrap();
++    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++    let record: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
++    let member = record["address"].as_str().unwrap().split_once('/').unwrap().1;
++    let worker = run(&away, &["--parent", member, "sleep", "100"]);
++    let local_member = run(&s, &["--parent", &pm, "sleep", "100"]);
++    assert_eq!(s.json(&["kill", "--keep-children", &pm])["state"], "finished");
++    assert_eq!(get(&away, member)["state"], "live");
++    assert!(get(&away, member)["parent"].is_null());
++    assert_eq!(get(&away, &worker)["state"], "live");
++    assert_eq!(get(&s, &local_member)["state"], "live");
++    assert!(get(&s, &local_member)["parent"].is_null());
++    let registry: serde_json::Value =
++        serde_json::from_slice(&std::fs::read(s.root.join("state/herdr-core/test/terminals.json")).unwrap()).unwrap();
++    let saved = registry["terminals"].as_object().unwrap().values().find(|t| t["address"] == pm).unwrap();
++    assert!(saved["afar"].is_null() || saved["afar"] == json!([]), "{saved}");
++}
++
++#[test]
++fn kill_modes_cli_never_send_a_kill_to_an_unknown_old_core() {
++    use std::io::{BufRead, BufReader, Write};
++    use std::os::unix::net::UnixListener;
++    use std::time::Duration;
++
++    for flag in ["--keep-children", "--all-children"] {
++    let s = Session::new();
++    std::fs::create_dir_all(s.socket().parent().unwrap()).unwrap();
++    let listener = UnixListener::bind(s.socket()).unwrap();
++    let old_core = std::thread::spawn(move || {
++        let (mut stream, _) = listener.accept().unwrap();
++        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
++        let mut input = BufReader::new(stream.try_clone().unwrap());
++        let mut line = String::new();
++        input.read_line(&mut line).unwrap();
++        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
++        assert_eq!(request["method"], "hello");
++        writeln!(stream, "{}", json!({"jsonrpc": "2.0", "id": request["id"], "result": {"features": []}})).unwrap();
++        line.clear();
++        assert_eq!(input.read_line(&mut line).unwrap(), 0, "an unsupported core received another request: {line}");
++    });
++    let (_, error) = s.err(&["--json", "kill", flag, "t1"]);
++    assert_eq!(error["error"]["kind"], "needs_update");
++    old_core.join().unwrap();
++    std::fs::remove_file(s.socket()).unwrap();
++    }
++}
+--- /dev/null
++++ b/crates/herdr-core/tests/all_children.rs
+@@ -0,0 +1,58 @@
++#![cfg(unix)]
++
++mod common;
++
++use common::*;
++use serde_json::{Value, json};
++
++#[test]
++fn all_children_closes_kept_outliving_and_nested_members_but_not_other_roots() {
++    let s = Session::new();
++    let pm = run(&s, &["sleep", "100"]);
++    let member = run(&s, &["--parent", &pm, "--keep", "--outlive-parent", "sleep", "100"]);
++    let worker = run(&s, &["--parent", &member, "--outlive-parent", "sleep", "100"]);
++    let finished = run(&s, &["--parent", &pm, "true"]);
++    wait_until("finished intermediate", || get(&s, &finished)["state"] == "finished");
++    let nested = run(&s, &["--parent", &finished, "--outlive-parent", "sleep", "100"]);
++    let unrelated = run(&s, &["sleep", "100"]);
++    let invalid = s.connect().call(1, "terminal.kill", json!({
++        "terminal": pm, "all_children": true, "keep_children": true
++    }));
++    assert_eq!(invalid["error"]["data"]["kind"], "invalid_params");
++    assert_eq!(get(&s, &pm)["state"], "live");
++    assert_eq!(s.json(&["kill", "--all-children", &pm])["state"], "finished");
++    for terminal in [&pm, &member, &worker, &nested] {
++        let record = get(&s, terminal);
++        assert_eq!(record["state"], "finished", "{record}");
++        assert_eq!(record["reason"], "killed", "{record}");
++    }
++    assert_eq!(get(&s, &unrelated)["state"], "live");
++    let late = s.cmd().env("HC_TERMINAL_ID", &pm)
++        .args(["--json", "run", "--bg", "--outlive-parent", "sleep", "100"]).output().unwrap();
++    assert!(!late.status.success());
++    let error: Value = serde_json::from_slice(&late.stderr).unwrap();
++    assert_eq!(error["error"]["kind"], "unavailable");
++}
++
++#[test]
++fn all_children_closes_remote_outliving_members_and_their_subtrees() {
++    let away = Session::new();
++    let mut s = Session::new();
++    s.env.push(fake_ssh(&s, &[("away", &away)]));
++    s.json(&["machine", "add", "away"]);
++    let pm = run(&s, &["sleep", "100"]);
++    let local = run(&s, &["--parent", &pm, "--outlive-parent", "sleep", "100"]);
++    let output = s.cmd().env("HC_TERMINAL_ID", &local)
++        .args(["--json", "run", "--bg", "--on", "away", "--outlive-parent", "sleep", "100"])
++        .output().unwrap();
++    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++    let record: Value = serde_json::from_slice(&output.stdout).unwrap();
++    let member = record["address"].as_str().unwrap().split_once('/').unwrap().1;
++    let worker = run(&away, &["--parent", member, "--keep", "--outlive-parent", "sleep", "100"]);
++    let unrelated = run(&away, &["sleep", "100"]);
++    assert_eq!(s.json(&["kill", &pm, "--all-children"])["state"], "finished");
++    assert_eq!(get(&s, &local)["state"], "finished");
++    assert_eq!(get(&away, member)["state"], "finished");
++    assert_eq!(get(&away, &worker)["state"], "finished");
++    assert_eq!(get(&away, &unrelated)["state"], "live");
++}
+--- a/schema/hc.openrpc.json
++++ b/schema/hc.openrpc.json
+@@ -2111,7 +2111,7 @@
+       }
+     },
+     {
+-      "description": "End the program: hangup, then terminate, then kill. Returns the observed result.",
++      "description": "End the program: hangup, then terminate, then kill. With keep_children, detach live direct children as roots and preserve their subtrees. With all_children, end every descendant, including kept and outliving children. The two options are mutually exclusive. Returns the observed result.",
+       "errors": [
+         {
+           "code": -32000,
+@@ -2133,12 +2133,36 @@
+             "kind": "unavailable"
+           },
+           "message": "unavailable"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "needs_update"
++          },
++          "message": "needs_update"
++        },
++        {
++          "code": -32602,
++          "data": {
++            "kind": "invalid_params"
++          },
++          "message": "invalid_params"
+         }
+       ],
+       "name": "terminal.kill",
+       "paramStructure": "by-name",
+       "params": [
+         {
++          "description": "End this terminal and every descendant, including kept and outliving children.",
++          "name": "all_children",
++          "required": false,
++          "schema": {
++            "default": false,
++            "description": "End this terminal and every descendant, including kept and outliving children.",
++            "type": "boolean"
++          }
++        },
++        {
+           "description": "Who is calling; a parent looking at its child has seen its news.",
+           "name": "caller",
+           "required": false,
+@@ -2148,6 +2172,16 @@
+               "string",
+               "null"
+             ]
++          }
++        },
++        {
++          "description": "Detach live direct children as roots and preserve their subtrees before ending this program.",
++          "name": "keep_children",
++          "required": false,
++          "schema": {
++            "default": false,
++            "description": "Detach live direct children as roots and preserve their subtrees before ending this program.",
++            "type": "boolean"
+           }
+         },
+         {

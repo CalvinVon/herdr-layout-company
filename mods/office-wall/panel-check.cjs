@@ -70,6 +70,11 @@ const find = (node, id) => node?.props?.id === id ? node : (node?.nodes ?? []).m
   const stale = new Panel(); stale.init({}, cx); await flush();
   assert.equal(stale.services[0].status, 'unknown');
   assert.ok(stale.serviceError);
+  files.set('/test/pin-only-snapshot.json', JSON.stringify({ _updatedAt: Date.now(), 'local:alpha': [{ id: 'manual-kept', name: '固定链接', url: 'https://example.org/kept' }] }));
+  target = { roomKey: 'local:alpha', serviceFile: '/test/pin-only-snapshot.json' };
+  const pinOnly = new Panel(); pinOnly.init({}, cx); await flush();
+  pinOnly.pins = [{ id: 'manual-kept', name: '固定链接', url: 'https://example.org/kept', qr: data.rooms['local:alpha'][0].qr }];
+  assert.ok(find(pinOnly.render(), 'open-0-0') && find(pinOnly.render(), 'copy-0-0'), 'a pin returned through the shared snapshot retains its URL actions');
   target = { roomKey: 'local:gamma', roomName: 'Gamma', services: [] };
   const first = new Panel(), second = new Panel(); first.init({}, cx); second.init({}, cx); await flush();
   first.edit(null, cx); first.name.set_value('一'); first.url.set_value('https://example.org/one'); first.saveEdit(cx); await flush();
@@ -111,10 +116,12 @@ const find = (node, id) => node?.props?.id === id ? node : (node?.nodes ?? []).m
   find(generated.render(), 'pin-0').props.on_click({}, cx); await flush();
   assert.equal(generated.pins[0].url, 'http://192.0.2.1:8081/');
   assert.equal(generated.pins[0].qrKind, 'generated');
-  target = { roomKey: 'local:delta', roomName: 'Delta', fileIds: ['desk-a', 'desk-a-pinned'], services: [
+  target = { roomKey: 'local:delta', space: 'delta-space', roomName: 'Delta', fileIds: ['desk-a', 'desk-a-pinned'], serviceFile: '/test/desk-snapshot.json', services: [
     { id: 'desk-a', kind: 'file', name: 'A 方案', path: '/tmp/a.md' },
+    { id: 'desk-a-pinned', kind: 'file', name: 'A 报告', path: '/tmp/a.html', url: '' },
     { id: 'desk-b', kind: 'file', name: 'B 方案', path: '/tmp/b.pdf' },
   ] };
+  files.set('/test/desk-snapshot.json', JSON.stringify({ _updatedAt: Date.now(), 'local:delta': [], _workstationFiles: { 'delta-space': target.services, 'duplicate-space': [] } }));
   const documents = new Panel(); documents.init({}, cx); await flush();
   documents.pins.push(
     { id: 'desk-a-pinned', kind: 'file', name: 'A 报告', path: '/tmp/a.html', url: '' },
@@ -132,6 +139,16 @@ const find = (node, id) => node?.props?.id === id ? node : (node?.nodes ?? []).m
   for (const id of ['wall-add', 'wall-add-note', 'wall-add-file']) assert.equal(find(documentView, id), undefined);
   find(documentView, 'file-open-0').props.on_click({}, cx); await flush();
   assert.deepEqual(opened.at(-1), { command: 'open', args: ['/tmp/a.md'] });
+  files.set('/test/desk-snapshot.json', JSON.stringify({ _updatedAt: Date.now(), 'local:delta': [] }));
+  documents.refreshServices(cx); await flush();
+  assert.ok(labels(documents.render()).includes('A 方案') && labels(documents.render()).includes('A 报告'), 'missing workstation metadata preserves the initial verified file list');
+  files.set('/test/desk-snapshot.json', JSON.stringify({ _updatedAt: Date.now(), 'local:delta': [], _workstationFiles: { 'delta-space': [target.services[0]], 'duplicate-space': target.services } }));
+  documents.refreshServices(cx); await flush();
+  assert.ok(labels(documents.render()).includes('A 方案'));
+  assert.equal(labels(documents.render()).includes('A 报告'), false, 'a removed workstation file must not be resurrected from pins or another Space');
+  files.set('/test/desk-snapshot.json', JSON.stringify({ _updatedAt: Date.now(), 'local:delta': [], _workstationFiles: { 'delta-space': [] } }));
+  documents.refreshServices(cx); await flush();
+  assert.equal(find(documents.render(), 'wall-card-0'), undefined, 'an authoritative empty workstation snapshot clears the dialog even when its files remain pinned');
   target = { ...target, fileIds: [] };
   const emptyDocuments = new Panel(); emptyDocuments.init({}, cx); await flush();
   assert.ok(labels(emptyDocuments.render()).includes('暂无工位文档。'));

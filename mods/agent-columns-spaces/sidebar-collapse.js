@@ -11,15 +11,20 @@ export const blockCollapsed = id => shared(collapsedKey(id)) === true;
 export function toggleBlock(id) {
   const block = find(layout(), id);
   if (!block) return;
-  const key = `sidebar-block-size.${shared("layout")}.${id}`;
-  if (blockCollapsed(id)) {
-    const size = shared(key)?.size ?? { weight: id === "spaces" ? 1 : 2 };
-    setShared(collapsedKey(id), false);
-    run("layout.resize", { id, ...size });
-  } else {
-    setShared(key, { size: block.size });
-    setShared(collapsedKey(id), true);
-    run("layout.resize", { id, px: id === "agents" ? 40 : 38 });
+  const blocks = [block, find(layout(), id === "agents" ? "spaces" : "agents")].filter(Boolean);
+  const sizeKey = id => `sidebar-block-size.${shared("layout")}.${id}`;
+  // A dragged divider can leave both blocks fixed; preserve both before giving the remainder to one.
+  if (blocks.every(item => !blockCollapsed(item.id))) {
+    for (const item of blocks) setShared(sizeKey(item.id), { size: item.size });
+  }
+  setShared(collapsedKey(id), !blockCollapsed(id));
+  for (const item of blocks) {
+    const size = blockCollapsed(item.id)
+      ? { px: item.id === "agents" ? 40 : 38 }
+      : blocks.some(other => blockCollapsed(other.id))
+        ? { weight: 1 }
+        : shared(sizeKey(item.id))?.size ?? item.size;
+    run("layout.resize", { id: item.id, ...size });
   }
 }
 

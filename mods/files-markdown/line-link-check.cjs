@@ -19,7 +19,7 @@ function element() {
 }
 
 const values = new Map(), reads = [], reveals = [], errors = [], external = [], jobs = [];
-let floating = false, load = async () => 'same\n\n中文 😀\nsame\n';
+let floating = false, publication, focusCwd = '/repo', load = async () => 'same\n\n中文 😀\nsame\n';
 const makeDocument = value => ({ value: () => value, release() {}, search() {}, on() {},
   reveal_line(line, column) { reveals.push({ document: this, line, column }); },
 });
@@ -27,17 +27,20 @@ const environment = {
   View: class {}, div: element, svg: element, v_flex: element, h_flex: element,
   Editor: { new: element }, EditorState: { new: options => makeDocument(options.value) },
   TextView: { new: element }, TextViewState: { markdown: makeDocument },
-  spaces: () => [{ id: 's1', active: true, folder: '/repo' }],
-  panes: () => [{ pane: 'p1', cwd: '/repo' }], focused: () => ({ pane: 'p1', terminal: 't1' }),
-  props: () => ({ floating }), theme: () => ({}), settings: () => ({}),
+  spaces: () => [{ id: 's1', active: true, folder: focusCwd }],
+  panes: () => [{ pane: 'p1', cwd: focusCwd }], focused: () => ({ pane: 'p1', terminal: 't1' }),
+  props: () => ({ floating, publication }), theme: () => ({}), settings: () => ({}),
   shared: key => values.get(key), setShared: (key, value) => values.set(key, value),
   notify: message => errors.push(message),
   readTextFile: async filename => { reads.push(filename); return load(filename); },
+  InputState: { new: () => ({ on() {} }) },
+  nextCommand: () => new Promise(() => {}), watchFolder: async () => { throw Error('watch unavailable'); },
+  exec: async () => ({ code: 0, stdout: '' }),
 };
 const source = fs.readFileSync(process.env.FILES_SOURCE || path.join(__dirname, 'main.js'), 'utf8')
   .replace(/^import .*;\n/gm, '').replace('export default class Files', 'class Files');
 const Files = new Function(...Object.keys(environment), `${source}\nreturn Files;`)(...Object.values(environment));
-const cx = { notify() {}, spawn(task) { jobs.push(task); }, open_url(url) { external.push(url); } };
+const cx = { notify() {}, spawn(task) { jobs.push(task); }, timer: { every() {} }, open_url(url) { external.push(url); } };
 const flush = async () => { while (jobs.length) await jobs.shift()(cx); };
 const makeViewer = () => Object.assign(new Files(), {
   context: { key: JSON.stringify({ cwd: '/repo', on: null, space: 's1' }) }, root: '/repo', on: null,
@@ -125,5 +128,26 @@ const request = async (view, target) => {
   values.set('files-markdown.open', target);
   view.render(cx);
   assert.equal(values.get('files-markdown.open'), target, 'an inactive docked copy leaves the request for the floating copy');
+  load = async () => '# Published report';
+  publication = { path: '/reports/plan.md', cwd: '/reports', space: 'report-space', on: null };
+  const published = new Files();
+  published.init({}, cx);
+  jobs.shift(); // The command listener stays pending for the lifetime of the view.
+  await flush();
+  assert.equal(reads.at(-1), publication.path, 'publication initialization reads the actual file');
+  assert.equal(published.file, publication.path);
+  assert.equal(published.markdown, '# Published report');
+  const panelCurrent = { file: '/repo/keep.md' };
+  const panelRestore = { mode: 'floating', context: published.context.key, file: '/repo/restore.md' };
+  values.set('files-markdown.current', panelCurrent);
+  values.set('files-markdown.restore', panelRestore);
+  focusCwd = '/different-project';
+  published.render(cx);
+  await flush();
+  assert.equal(published.root, '/reports', 'focus changes cannot retarget a published document');
+  assert.equal(published.file, publication.path);
+  assert.equal(values.get('files-markdown.open'), target, 'publication does not consume panel opens');
+  assert.equal(values.get('files-markdown.restore'), panelRestore, 'publication does not consume panel transfers');
+  assert.equal(values.get('files-markdown.current'), panelCurrent, 'publication does not overwrite panel state');
   console.log('Source links passed: exact file/line/column handoff, plain opens, inline/floating, URI decoding, Windows paths, blank lines, no truncation, same-file reuse and stale-load protection.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

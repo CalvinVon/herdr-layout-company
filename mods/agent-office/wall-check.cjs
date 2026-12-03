@@ -10,6 +10,9 @@ assert.deepEqual(card?.urls, ['http://localhost:8081/', 'http://192.0.2.1:8081/'
 const restarted = extractService('App running at:\n Local: http://localhost:8081/\n Network: http://192.0.2.1:8081/\nApp running at:\n Local: http://localhost:8082/\n Network: http://192.0.2.1:8082/');
 assert.deepEqual(restarted?.urls, ['http://localhost:8082/', 'http://192.0.2.1:8082/']);
 assert.equal(serviceForeground({ foreground: { name: 'node', argv: ['npm run serve:web'], pid: 42 } }).name, 'npm run serve:web');
+const wrapper = { foreground: { name: 'bash', pid: 42552, argv: ['/bin/bash', '-lc', 'set -o pipefail; CI=1 PORT=3103 npm run serve:android:drn 2>&1 | tee /tmp/dev.log'] } };
+assert.equal(serviceForeground(wrapper)?.name, 'npm run serve:android:drn', 'shell command wrappers must reach service discovery');
+assert.equal(serviceForeground({ foreground: { name: 'bash', pid: 42552, argv: ['/bin/bash', '-l'] } }), null, 'an interactive shell does not prove a service is running');
 assert.throws(() => parseWallPins('{"version":1,"rooms":{"project":[null]}}'));
 assert.throws(() => parseWallPins('{"version":1,"rooms":{"project":[{"id":"n","name":"note","url":"","kind":"note"}]}}'));
 assert.equal(parseWallPins('{"version":1,"rooms":{"project":[{"id":"n","name":"note","url":"","kind":"note","text":"value"}]}}').project[0].text, 'value');
@@ -19,6 +22,11 @@ assert.equal(activeSessionGoal([room], [agent], { terminal: 't1', pane: 'p1', ta
 assert.equal(activeSessionGoal([room], [{ ...agent, title: 'π ⠙ 实现服务信息墙' }], { terminal: 't1', pane: 'p1', tab: 'tab1' })?.card.text, '实现服务信息墙');
 assert.equal(activeSessionGoal([room], [agent], { terminal: 't2', pane: 'p2', tab: 'tab1' })?.roomKey, 'local:alpha');
 assert.equal(activeSessionGoal([room], [agent, { ...agent, address: 't3', pane: 'p3' }], { terminal: 't2', pane: 'p2', tab: 'tab1' }), null);
+const shownAgent = { ...agent, address: 'shown', pane: 'shown-pane', tab: 'shown-tab', title: 'Shown 会话目标' };
+const shownRoom = { projectKey: 'local:shown', machine: null, members: [{ terminal: 'shown', pane: 'shown-pane', tab: 'shown-tab' }] };
+assert.equal(activeSessionGoal([room, shownRoom], [agent, shownAgent], { shown: 'shown', terminal: 't1', pane: 'p1', tab: 'tab1' })?.roomKey, 'local:shown', 'the shown terminal goal must precede the original pane goal');
+assert.equal(activeSessionGoal([room, shownRoom], [agent, shownAgent], { terminal: 'shown', pane: 'p1' })?.card.text, shownAgent.title);
+assert.equal(activeSessionGoal([room, shownRoom], [agent, shownAgent], { agent: 'shown', pane: 'p1' })?.card.id, 'goal:shown');
 const rows = [
   '1111111011000010101111111','1000001000000110101000001','1011101010011101001011101','1011101011010110001011101','1011101011110011101011101','1000001001001010101000001','1111111010101010101111111','0000000001010001100000000','1111001010000001110011101','1111000001000100010100010','0111001010000100111110000','0010100110011110000001100','0010111011010111011010111','0100000101110001111110001','0111111111101100100010110','1000000111101011111110001','0010011000010101111111111','0000000011001110100010101','1111111001011100101010111','1000001001001011100010011','1011101001111100111111010','1011101011101101011011111','1011101011111100011010110','1000001011000001011010100','1111111011001010011111111'
 ];
